@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" role="img" aria-labelledby="iconTitle iconDesc">
+  <title id="iconTitle">桌面收纳分类 · 纯卡片</title>
+  <desc id="iconDesc">白色圆角底板上，三张高低错落的黑色圆角卡片并排而立，无外框无底杠，最轻量表达分类。</desc>
+
+  <g id="surface" aria-label="白色圆角底板">
+    <rect x="1" y="1" width="22" height="22" rx="6" fill="#FFFFFF"/>
+  </g>
+
+  <g id="category-cards" aria-label="三张分类卡片">
+    <rect id="card-left" x="4.3" y="7.6" width="4.6" height="10.4" rx="1.5" fill="#000000"/>
+    <rect id="card-center" x="9.7" y="5.2" width="4.6" height="12.8" rx="1.5" fill="#000000"/>
+    <rect id="card-right" x="15.1" y="6.9" width="4.6" height="11.1" rx="1.5" fill="#000000"/>
+  </g>
+</svg>

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" role="img" aria-labelledby="iconTitle iconDesc">
+  <title id="iconTitle">桌面收纳分类 · 反色</title>
+  <desc id="iconDesc">黑色圆角底板上，三根高低错落的白色圆角竖条立于一条白色底杠之上，现代深色风格。</desc>
+
+  <g id="surface" aria-label="黑色圆角底板">
+    <rect x="1" y="1" width="22" height="22" rx="6" fill="#000000"/>
+  </g>
+
+  <g id="category-bars" aria-label="三类图标竖条">
+    <rect id="bar-left" x="4.8" y="7.2" width="4.2" height="8.8" rx="1.4" fill="#FFFFFF"/>
+    <rect id="bar-center" x="9.9" y="5.0" width="4.2" height="11.0" rx="1.4" fill="#FFFFFF"/>
+    <rect id="bar-right" x="15.0" y="6.8" width="4.2" height="9.2" rx="1.4" fill="#FFFFFF"/>
+  </g>
+
+  <g id="tray-base" aria-label="收纳底杠">
+    <rect id="tray-bar" x="4.0" y="15.5" width="16.0" height="3.2" rx="1.6" fill="#FFFFFF"/>
+  </g>
+</svg>

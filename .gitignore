@@ -1,0 +1,31 @@
+# Python / 构建产物
+__pycache__/
+*.py[cod]
+build/
+dist/
+_wheels/
+
+# 本地配置与日志
+config.json
+config.json.*
+*.log
+_probe_cfg.json
+
+# 调试、探针与临时文件
+.screenshots/
+.workbuddy/
+_*.png
+_*.py
+_*.txt
+_verify_*
+*.tmp
+
+# 根目录设计草稿图
+/*.png
+
+# 含本机路径的本地启动脚本
+启动Tidy.bat
+
+# 系统文件
+Thumbs.db
+desktop.ini

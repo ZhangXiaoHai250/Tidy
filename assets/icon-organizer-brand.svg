@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" role="img" aria-labelledby="iconTitle iconDesc">
+  <title id="iconTitle">桌面收纳分类 · 品牌红</title>
+  <desc id="iconDesc">品牌红圆角底板上，三张白色卡片插入白色收纳盒，盒身以红色负形分成三格，呼应现有应用图标。</desc>
+
+  <g id="surface" aria-label="品牌红圆角底板">
+    <rect x="1" y="1" width="22" height="22" rx="6" fill="#E84B3C"/>
+  </g>
+
+  <g id="category-cards" aria-label="待归类的三张卡片">
+    <rect id="card-left" x="4.3" y="6.2" width="4.4" height="6.0" rx="1.2" fill="#FFFFFF"/>
+    <rect id="card-center" x="9.8" y="5.0" width="4.4" height="7.2" rx="1.2" fill="#FFFFFF"/>
+    <rect id="card-right" x="15.3" y="6.7" width="4.4" height="5.5" rx="1.2" fill="#FFFFFF"/>
+  </g>
+
+  <g id="organizer-box" aria-label="收纳盒与分类格">
+    <path id="box-body" d="M 3.6 11.6 H 20.4 V 17.0 A 2.2 2.2 0 0 1 18.2 19.2 H 5.8 A 2.2 2.2 0 0 1 3.6 17.0 Z" fill="#FFFFFF"/>
+    <rect id="slot-left" x="9.0" y="12.5" width="1.4" height="5.5" fill="#E84B3C"/>
+    <rect id="slot-right" x="14.6" y="12.5" width="1.4" height="5.5" fill="#E84B3C"/>
+  </g>
+</svg>
