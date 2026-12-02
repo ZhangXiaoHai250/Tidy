@@ -45,6 +45,7 @@ import autostart
 import icons
 import thumbnails
 import render
+import search_index
 from edge_trigger import EdgeTrigger
 from themes import THEMES, build_qss, theme_tokens
 from config import (Config, SPECIAL_CATEGORIES, app_dir, ICON_SIZE_MIN,
@@ -3196,6 +3197,8 @@ class MainWindow(QMainWindow):
         self.search = QLineEdit()
         self.search.setObjectName("searchBox")
         self.search.setPlaceholderText("搜索应用或分类…")
+        self.search.setToolTip(
+            "支持名称、全拼与拼音首字母：wyyyy → 网易云音乐，vsc → Visual Studio Code")
         self.search.setClearButtonEnabled(True)
         self.search.installEventFilter(self)   # Esc 清空 / 焦点描边
         self.search.textChanged.connect(self._on_search_changed)
@@ -4053,23 +4056,37 @@ class MainWindow(QMainWindow):
         else:
             self.launch(item)
 
+    def _search_items(self, pool, query):
+        """按匹配度过滤 + 排序（原文 / 全拼 / 首拼），同分按使用频率。"""
+        scored = []
+        for it in pool:
+            s = search_index.score(query, it.name)
+            if s > 0:
+                scored.append((s, it))
+        scored.sort(key=lambda p: (-p[0],
+                                   -self.cfg.usage_count(p[1].key),
+                                   p[1].name.lower()))
+        return [it for _, it in scored]
+
     def refresh_grid(self, animate=False):
         cur = self._current_cat
-        q = self.search.text().strip().lower()
+        q = self.search.text().strip()
         in_folder = bool(self._folder_stack)
         crumb = ""
         if in_folder:
             items = list(self._folder_listing)
             if q:
-                items = [it for it in items if q in it.name.lower()]
-                empty_tip = f"这个文件夹里没有匹配「{q}」的项目"
+                items = self._search_items(items, q)
+                empty_tip = f"这个文件夹里没有匹配「{q}」的项目\n支持拼音首字母，如 wyyyy"
             else:
                 empty_tip = "这个文件夹是空的\n双击文件夹可再往里进一层"
             title = self._folder_name()
             crumb = self._folder_crumb_html()
         elif q:
-            items = [it for it in self.all_items if q in it.name.lower()]
-            title, empty_tip = "搜索结果", f"没有匹配「{q}」的应用"
+            items = self._search_items(self.all_items, q)
+            title = "搜索结果"
+            empty_tip = (f"没有匹配「{q}」的应用\n"
+                         "支持拼音首字母，例如 wyyyy → 网易云音乐")
         elif cur == PSEUDO_DESKTOP:
             items = [it for it in self.all_items if getattr(it, "level", 0) == 0]
             title, empty_tip = "桌面", "桌面上还没有任何图标"
@@ -4080,8 +4097,9 @@ class MainWindow(QMainWindow):
             items = [it for it in self.all_items if it.category == cur]
             title = cur
             empty_tip = "这里空空如也\n在图标上右键即可归类到这里"
-        # 文件夹视图保持「文件夹在前 + 名称」的资源管理器顺序，不按使用频率打乱
-        if not in_folder:
+        # 文件夹视图保持「文件夹在前 + 名称」的资源管理器顺序，不按使用频率打乱；
+        # 搜索结果已由 _search_items 按匹配度排好，不能再被使用频率覆盖
+        if not in_folder and not q:
             items.sort(key=lambda it: (-self.cfg.usage_count(it.key),
                                        it.name.lower()))
 
