@@ -56,6 +56,31 @@ THEMES = {
         "SEL_BG": "rgba(230,33,23,0.10)", "SEL_BORDER": "rgba(230,33,23,0.45)",
         "MENU_BG": "#ffffff",
     },
+    "柔白": {
+        # 白色但不刺眼：底色是带一点灰绿的纸白，卡片只比底色亮一级，
+        # 正文用墨灰而不是纯黑，强调色也压低了饱和度——长时间看不累。
+        "BG": "#e8eae5", "SURFACE": "#f5f6f2", "SURFACE2": "#dfe2db",
+        "BORDER": "#d3d6cf", "TEXT": "#242823", "TEXT2": "#61675e",
+        "GRID_TEXT": "#2c302b", "NAV_TEXT": "#343932", "ACCENT": "#c0463a", "ACCENT2": "#a93a2f",
+        "ACCENT_TEXT": "#ffffff",
+        "ROOT_TOP": "#eff1ec", "ROOT_BOTTOM": "#dcdfd8",
+        "SIDEBAR_BG": "rgba(255,255,255,0.58)",
+        "SIDEBAR_LINE": "rgba(28,36,28,0.075)",
+        "GLASS_HI": "rgba(255,255,255,0.62)",
+        "GLOW": "rgba(192,70,58,0.018)",
+        "HOVER": "rgba(28,36,28,0.055)",
+        "ROW_HOVER": "rgba(28,36,28,0.05)",
+        "ROW_ACTIVE": "rgba(28,36,28,0.045)",
+        "NAV_SEL": "#dee1da",
+        "PILL_BG": "rgba(255,255,255,0.72)",
+        "PILL_BORDER": "rgba(28,36,28,0.09)",
+        "BADGE_BG": "rgba(28,36,28,0.05)",
+        "CHIP_BG": "rgba(255,255,255,0.72)",
+        "CHIP_HOVER": "rgba(28,36,28,0.05)",
+        "CHIP_SEL_BG": "#2a3029", "CHIP_SEL_TEXT": "#f3f5f0",
+        "SEL_BG": "rgba(192,70,58,0.10)", "SEL_BORDER": "rgba(192,70,58,0.42)",
+        "MENU_BG": "#f5f6f2",
+    },
     "奶白色": {
         "BG": "#f8f3ea", "SURFACE": "#fffdf7", "SURFACE2": "#f1eadc",
         "BORDER": "#e6ddca", "TEXT": "#3a3327", "TEXT2": "#716656",
@@ -343,6 +368,19 @@ QLabel#dlgTip {{
 QLabel#dlgTitle {{
     color: {TEXT}; font-size: 16px; font-weight: 600; background: transparent;
 }}
+
+/* ---- 桌面体检 ---- */
+#healthScroll, #healthScroll > QWidget > QWidget {{
+    background: transparent;
+}}
+#healthRow {{
+    background: {SURFACE2}; border: 1px solid {BORDER}; border-radius: 10px;
+}}
+#healthRow:hover {{ background: {HOVER}; }}
+#healthName {{ color: {TEXT}; font-size: 13.5px; background: transparent; }}
+#healthHint {{ color: {TEXT2}; font-size: 12px; background: transparent; }}
+#healthSummary {{ color: {TEXT2}; font-size: 13px; background: transparent; }}
+#healthEmpty {{ color: {TEXT2}; font-size: 14px; background: transparent; }}
 """
 
 

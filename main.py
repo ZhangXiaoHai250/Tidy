@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QApplication, QStyleFactory
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from ui_main import MainWindow
+import version
 
 
 # 单实例标识：第二个实例把「show」消息发给已有实例后立即退出，
@@ -118,6 +119,7 @@ def main():
         Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication(sys.argv)
     app.setApplicationName("Tidy")
+    app.setApplicationVersion(version.__version__)
     app.setQuitOnLastWindowClosed(False)  # 关闭窗口 = 保留托盘与右缘箭头
 
     # Windows 11 原生样式会给右键菜单额外绘制一层右下角投影：QSS 圆角之外的

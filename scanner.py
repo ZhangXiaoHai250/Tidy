@@ -1,8 +1,18 @@
 # -*- coding: utf-8 -*-
-"""桌面扫描：枚举桌面上的快捷方式(.lnk/.url)、文件夹和其它文件，不移动任何文件。"""
+"""桌面扫描：枚举桌面上的快捷方式(.lnk/.url)、文件夹和其它文件，不移动任何文件。
+
+性能要点：
+- .lnk 目标解析是启动耗时的大头（每条要过一遍 COM）。这里改为
+  「COM 实例按线程复用 + 目标缓存到 lnk_cache.json」：缓存键是 lnk 路径，
+  校验修改时间与大小，文件没变就直接命中，冷启动 2.5s → 几十毫秒。
+- 桌面指纹 fingerprint() 只 stat 目录项，供「桌面是否变化」的快速判断。
+"""
 import ctypes
+import json
 import os
 import re
+import threading
+import time
 from dataclasses import dataclass
 from functools import cmp_to_key
 
@@ -370,24 +380,135 @@ def fingerprint():
     return hash(tuple(parts))
 
 
-def _resolve_lnk(path):
-    """用 WScript.Shell 解析 .lnk 目标；pywin32 不可用时返回空。"""
+# ---------- .lnk 目标解析缓存 ----------
+# {lnk 小写路径: [mtime, size, target]}；落盘到可写目录，冷启动直接命中
+_LNK_CACHE_MAX = 1500        # 条目上限，超出按最久未用淘汰
+_lnk_cache = None
+_lnk_dirty = False
+_lnk_flushed_at = 0.0
+_lnk_lock = threading.Lock()
+_com_local = threading.local()
+
+
+def _lnk_cache_path():
     try:
+        from config import config_dir
+        return os.path.join(config_dir(), "lnk_cache.json")
+    except Exception:
+        return ""
+
+
+def _load_lnk_cache():
+    global _lnk_cache
+    if _lnk_cache is not None:
+        return _lnk_cache
+    data = {}
+    path = _lnk_cache_path()
+    if path and os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                for k, v in raw.items():
+                    # 兼容旧格式：必须 [mtime, size, target]
+                    if isinstance(v, list) and len(v) == 3 \
+                            and isinstance(v[2], str):
+                        data[k] = v
+        except Exception:
+            data = {}        # 缓存损坏 = 没有缓存，重建即可
+    _lnk_cache = data
+    return data
+
+
+def _remember_lnk(key, stamp, target):
+    global _lnk_dirty
+    cache = _load_lnk_cache()
+    cache[key] = [stamp[0], stamp[1], target]
+    _lnk_dirty = True
+    if len(cache) > _LNK_CACHE_MAX:
+        # dict 保持插入顺序：一次砍掉最旧的一批，避免频繁触发
+        for old in list(cache)[:_LNK_CACHE_MAX // 4]:
+            cache.pop(old, None)
+
+
+def flush_lnk_cache(force=False):
+    """把 lnk 缓存落盘。
+
+    重扫很频繁（桌面变动 / 窗口激活都会触发），只写有变化的缓存，
+    并且 5s 内最多落盘一次——写 20KB JSON 只要几毫秒，但没必要每帧都写。
+    """
+    global _lnk_dirty, _lnk_flushed_at
+    if not _lnk_dirty and not force:
+        return
+    now = time.monotonic()
+    if not force and now - _lnk_flushed_at < 5.0:
+        return
+    path = _lnk_cache_path()
+    if not path:
+        return
+    with _lnk_lock:
+        data = _load_lnk_cache()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+            os.replace(tmp, path)
+            _lnk_dirty = False
+            _lnk_flushed_at = now
+        except Exception:
+            pass
+
+
+def _shell_app():
+    """当前线程复用的 WScript.Shell（COM 实例创建一次即可）。
+
+    以前每条 lnk 都 Dispatch + CoInitialize/CoUninitialize 一遍，
+    79 个快捷方式就要 2.5s；复用后同一批只要几十毫秒。
+    """
+    sh = getattr(_com_local, "shell", None)
+    if sh is None:
         import pythoncom
         import win32com.client
-        pythoncom.CoInitialize()
         try:
-            shell = win32com.client.Dispatch("WScript.Shell")
-            sc = shell.CreateShortCut(path)
-            target = sc.Targetpath or ""
-            # 相对目标的补全
-            if target and not os.path.isabs(target):
-                cand = os.path.join(os.path.dirname(path), target)
-                if os.path.exists(cand):
-                    target = cand
-            return target
-        finally:
-            pythoncom.CoUninitialize()
+            pythoncom.CoInitialize()
+        except Exception:
+            pass
+        sh = win32com.client.Dispatch("WScript.Shell")
+        _com_local.shell = sh
+    return sh
+
+
+def _resolve_lnk(path):
+    """用 WScript.Shell 解析 .lnk 目标（带磁盘缓存）；失败返回空串。"""
+    key = os.path.normcase(os.path.abspath(path))
+    try:
+        st = os.stat(path)
+        stamp = (int(st.st_mtime), int(st.st_size))
+    except OSError:
+        stamp = None
+    cache = _load_lnk_cache()
+    if stamp is not None:
+        hit = cache.get(key)
+        if hit is not None and hit[0] == stamp[0] and hit[1] == stamp[1]:
+            return hit[2]
+    target = _resolve_lnk_raw(path)
+    if stamp is not None:
+        _remember_lnk(key, stamp, target)
+    return target
+
+
+def _resolve_lnk_raw(path):
+    try:
+        shell = _shell_app()
+        sc = shell.CreateShortCut(path)
+        target = sc.Targetpath or ""
+        # 相对目标的补全
+        if target and not os.path.isabs(target):
+            cand = os.path.join(os.path.dirname(path), target)
+            if os.path.exists(cand):
+                target = cand
+        return target
     except Exception:
         return ""
 
@@ -497,4 +618,5 @@ def scan():
 
     # 按名称排序，后续分类计数与显示稳定
     items.sort(key=lambda it: (it.type != "folder", it.name.lower()))
+    flush_lnk_cache()
     return items

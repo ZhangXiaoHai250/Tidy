@@ -14,24 +14,29 @@
 入口交互：鼠标贴近屏幕右缘 → 箭头滑出 → 点击唤出面板（淡入+滑入）。
 """
 import ctypes
+import json
 import math
 import os
 import subprocess
+import sys
+import tempfile
 import time
+from collections import OrderedDict
 from ctypes import wintypes
 from html import escape
 
 from PySide6.QtCore import (QAbstractNativeEventFilter, QEasingCurve, QEvent,
                             QFileSystemWatcher, QMimeData, QObject,
                             QPoint, QPointF, QRect, QRectF, QSize,
-                            Qt, QTimer, QUrl, Signal)
+                            Qt, QThread, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QAction, QBrush, QColor, QCursor, QDesktopServices,
                            QDrag, QFont, QFontDatabase, QFontMetrics, QIcon,
                            QKeySequence, QLinearGradient, QPainter,
                            QPainterPath, QPalette, QPen, QPixmap,
                            QRadialGradient, QShortcut)
 from PySide6.QtWidgets import (
-    QAbstractButton, QAbstractItemView, QApplication, QComboBox, QDialog,
+    QAbstractButton, QAbstractItemView, QApplication, QCheckBox, QComboBox,
+    QDialog,
     QFrame, QGraphicsOpacityEffect, QHBoxLayout, QHeaderView,
     QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
     QMenu, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSlider,
@@ -46,6 +51,8 @@ import icons
 import thumbnails
 import render
 import search_index
+import updater
+import version
 from edge_trigger import EdgeTrigger
 from themes import THEMES, build_qss, theme_tokens
 from config import (Config, SPECIAL_CATEGORIES, app_dir, ICON_SIZE_MIN,
@@ -57,6 +64,10 @@ PSEUDO_DESKTOP = "__desktop__"   # 伪分类：只显示直接摆在桌面上的
 
 # 侧栏分类行拖拽排序使用的私有 MIME（仅在本进程内传递分类名）
 NAV_DRAG_MIME = "application/x-tidy-nav-row"
+# 网格条目拖到侧栏分类（JSON 数组：item key 列表）
+ITEM_DRAG_MIME = "application/x-tidy-keys"
+# 桌面体检：超过这么多天没用过 → 提示「久未使用」
+HEALTH_UNUSED_DAYS = 90
 
 # ---------- 设计令牌 ----------
 ACCENT = "#ff4e45"          # 品牌红（托盘/默认兜底用）
@@ -242,7 +253,7 @@ LINE_SVG = {
     "menu": "panel-left", "refresh": "refresh-cw", "rules": "sliders-horizontal",
     "theme": "palette", "search": "search", "clock": "clock", "plus": "plus",
     "mic": "mic", "settings": "settings", "perf": "monitor",
-    "back": "arrow-left",
+    "back": "arrow-left", "health": "shield-check",
 }
 
 
@@ -596,6 +607,8 @@ class SideNavRow(QWidget):
     clicked = Signal(str)
     contextRequested = Signal(str, QPoint)
     dragFinished = Signal(str)
+    # 网格里的条目被拖到本行： (分类名, [item key])
+    itemsDropped = Signal(str, list)
 
     ROW_H = 40
     ICON_PX = 22
@@ -622,9 +635,11 @@ class SideNavRow(QWidget):
         self._press_pos = QPoint()
         self._drag_armed = False    # 本次按下已越过拖动阈值（用于吞掉随后的点击）
         self._dragging = False      # 正处在 QDrag 模态循环中
+        self._drop_hover = False    # 网格条目悬停在本行上方（等待松手归类）
         self.setFixedHeight(self.ROW_H)
         self.setCursor(Qt.PointingHandCursor)
         self.setAttribute(Qt.WA_Hover, True)
+        self.setAcceptDrops(True)
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._emit_menu)
         self.setToolTip(label)
@@ -641,7 +656,8 @@ class SideNavRow(QWidget):
 
     # 动作行（刷新/设置）使用顶栏线条图标而非分类图标
     _LINE_KINDS = {"__act_refresh__": "refresh", "__act_settings__": "settings",
-                   "__act_rules__": "rules", "__act_theme__": "theme"}
+                   "__act_rules__": "rules", "__act_theme__": "theme",
+                   "__act_health__": "health"}
 
     def _pixmap(self, color):
         kind = self._LINE_KINDS.get(self.name)
@@ -746,6 +762,58 @@ class SideNavRow(QWidget):
                 return
         super().mouseMoveEvent(e)
 
+    # ---- 接收网格条目：拖到分类上松手 = 批量归类 ----
+    def _dropped_keys(self, mime):
+        if mime is None or not mime.hasFormat(ITEM_DRAG_MIME):
+            return []
+        try:
+            raw = bytes(mime.data(ITEM_DRAG_MIME)).decode("utf-8")
+            keys = json.loads(raw)
+        except Exception:
+            return []
+        if not isinstance(keys, list):
+            return []
+        return [k for k in keys if isinstance(k, str) and k]
+
+    def _accepts_items(self):
+        if not self.name or self.name.startswith("__act"):
+            return False
+        # 「桌面」是实时视图，「未分类」不是手动分类目标
+        return self.name not in (PSEUDO_DESKTOP, "未分类")
+
+    def _set_drop_hover(self, on):
+        on = bool(on)
+        if self._drop_hover != on:
+            self._drop_hover = on
+            self.update()
+
+    def dragEnterEvent(self, e):
+        if self._accepts_items() and self._dropped_keys(e.mimeData()):
+            self._set_drop_hover(True)
+            e.acceptProposedAction()
+            return
+        e.ignore()
+
+    def dragMoveEvent(self, e):
+        if self._accepts_items() and self._dropped_keys(e.mimeData()):
+            self._set_drop_hover(True)
+            e.acceptProposedAction()
+            return
+        e.ignore()
+
+    def dragLeaveEvent(self, e):
+        self._set_drop_hover(False)
+        super().dragLeaveEvent(e)
+
+    def dropEvent(self, e):
+        keys = self._dropped_keys(e.mimeData()) if self._accepts_items() else []
+        self._set_drop_hover(False)
+        if not keys:
+            e.ignore()
+            return
+        e.acceptProposedAction()
+        self.itemsDropped.emit(self.name, keys)
+
     # ---- 拖动排序 ----
     def set_reorderable(self, on):
         """缩略态（图标模式）下关闭拖动，避免误触。"""
@@ -814,6 +882,18 @@ class SideNavRow(QWidget):
             p.setPen(Qt.NoPen)
             p.setBrush(flash)
             p.drawRoundedRect(QRectF(0, 0, w, h), self._radius, self._radius)
+
+        # 网格条目悬停：虚线强调框 + 淡色底，明确「松手就归到这里」
+        if self._drop_hover:
+            accent = qcolor(t["ACCENT"])
+            fill = qcolor(accent)
+            fill.setAlphaF(0.10)
+            pen = QPen(accent, 1.4)
+            pen.setStyle(Qt.DashLine)
+            p.setPen(pen)
+            p.setBrush(fill)
+            p.drawRoundedRect(QRectF(0.8, 0.8, w - 1.6, h - 1.6),
+                              self._radius, self._radius)
 
         px = self._icon_px()
         if compact:
@@ -1237,6 +1317,7 @@ class NavPanel(QWidget):
     groupToggled = Signal(bool)
     orderChanged = Signal(list)      # 分类行被拖动重排后的新顺序
     topOrderChanged = Signal(list)   # 桌面 / 全部 互换后的新顺序
+    itemsDropped = Signal(str, list)  # 网格条目被拖到某个分类上
 
     def __init__(self, tokens, parent=None):
         super().__init__(parent)
@@ -1272,12 +1353,14 @@ class NavPanel(QWidget):
                                       show_badge=False, reorderable=True)
         self.row_desktop.clicked.connect(self._select)
         self.row_desktop.contextRequested.connect(self.contextRequested.emit)
+        self.row_desktop.itemsDropped.connect(self.itemsDropped)
         self.row_desktop.setToolTip("桌面当前的内容（随桌面变化自动刷新）")
 
         self.row_all = SideNavRow(PSEUDO_ALL, "全部", tokens, show_badge=False,
                                   reorderable=True)
         self.row_all.clicked.connect(self._select)
         self.row_all.contextRequested.connect(self.contextRequested.emit)
+        self.row_all.itemsDropped.connect(self.itemsDropped)
 
         self.divider = SideDivider(tokens)
         self.group_head = NavGroupHeader("分类", tokens)
@@ -1325,6 +1408,7 @@ class NavPanel(QWidget):
                              reorderable=cat not in SPECIAL_CATEGORIES)
             row.clicked.connect(self._select)
             row.contextRequested.connect(self.contextRequested.emit)
+            row.itemsDropped.connect(self.itemsDropped)
             row.dragFinished.connect(self.group_body.cancel_drag)
             self.group_flow.addWidget(row)
             self._rows[cat] = row
@@ -1463,6 +1547,83 @@ class SideSectionLabel(QWidget):
         p.end()
 
 
+class AppGrid(QListWidget):
+    """图标网格：支持 Ctrl/Shift/框选多选，并能把选中项拖到侧栏分类。
+
+    拖动数据只带 item key（JSON），不移动任何真实文件；松手后由主窗口
+    写入手动归类。文件夹浏览态（软件内进文件夹）不允许外拖。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.setDragEnabled(True)
+        self.setDragDropMode(QAbstractItemView.DragOnly)
+        self.setDefaultDropAction(Qt.MoveAction)
+
+    def _drag_keys(self):
+        keys = []
+        for it in self.selectedItems():
+            key = it.data(Qt.ItemDataRole.UserRole + 1)
+            if key:
+                keys.append(key)
+        return list(dict.fromkeys(keys))
+
+    def startDrag(self, supported_actions):
+        win = self.window()
+        if getattr(win, "_folder_stack", None):
+            return                      # 文件夹内部的条目不属于桌面，不能归类
+        keys = self._drag_keys()
+        if not keys:
+            return
+        mime = QMimeData()
+        mime.setData(ITEM_DRAG_MIME, json.dumps(keys).encode("utf-8"))
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        drag.setPixmap(self._drag_pixmap(keys))
+        drag.setHotSpot(QPoint(24, 24))
+        drag.exec(Qt.MoveAction)
+
+    def _drag_pixmap(self, keys):
+        """拖影：首个条目的图标 + 「N 项」标签，让批量拖动一眼可辨。"""
+        count = len(keys)
+        tokens = getattr(self.window(), "_tokens", None) or {}
+        bg = qcolor(tokens.get("SURFACE", "#2b2b2b"))
+        bg.setAlphaF(0.96)
+        fg = qcolor(tokens.get("TEXT", "#ffffff"))
+        border = qcolor(tokens.get("BORDER", "#555555"))
+        icon = QIcon()
+        items = self.selectedItems()
+        if items:
+            icon = items[0].icon()
+        label = f"{count} 项" if count > 1 else (items[0].text() if items
+                                                 else "")
+        fm = QFontMetrics(ui_font(12))
+        text_w = min(150, fm.horizontalAdvance(label)) if label else 0
+        w = 12 + 40 + (10 + text_w if label else 0) + 12
+        h = 64
+        pm = QPixmap(int(w * 2), int(h * 2))
+        pm.setDevicePixelRatio(2.0)
+        pm.fill(Qt.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(QPen(border, 1))
+        p.setBrush(bg)
+        p.drawRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 12, 12)
+        if not icon.isNull():
+            pm_icon = icon.pixmap(80, 80)
+            p.drawPixmap(QRectF(12, 12, 40, 40), pm_icon,
+                         QRectF(0, 0, pm_icon.width(), pm_icon.height()))
+        if label:
+            p.setFont(ui_font(12))
+            p.setPen(fg)
+            p.drawText(QRectF(62, 0, text_w + 4, h),
+                       Qt.AlignVCenter | Qt.AlignLeft,
+                       fm.elidedText(label, Qt.ElideRight, text_w + 4))
+        p.end()
+        return pm
+
+
 class GridDelegate(QStyledItemDelegate):
     """应用卡片委托：参考图的大卡片节奏——大图标 + 两行名称 + 一行分类说明。
 
@@ -1481,6 +1642,10 @@ class GridDelegate(QStyledItemDelegate):
     CARD_W = 210
     # 图标之外的固定高度：上下留白 + 两行名称（不含可调行间距）
     BASE_H = 68
+    # 纹理缓存上限（LRU）。128px 图标约 55KB/张，192 张 ≈ 10MB；
+    # 旧实现是「到 320 张整表清空」，清空瞬间整片网格会重做缩放，
+    # 长列表滚动时会周期性卡一下。
+    TEX_MAX = 192
 
     def __init__(self, view, tokens_fn, parent=None, icon=ICON, gpu=False,
                  row_gap=4, h_inset=6):
@@ -1490,7 +1655,7 @@ class GridDelegate(QStyledItemDelegate):
         self._t = 0.0                 # 悬停过渡进度 0..1
         self._target = 0.0
         self._hover_index = None      # QModelIndex
-        self._tex = {}                # (item_key, device_px) -> 预缩放纹理
+        self._tex = OrderedDict()     # (item_key, device_px, cacheKey) -> 纹理
         self._dirty_rows = set()      # 本帧需要重绘的行（GPU 局部刷新）
         self._icon = int(icon)
         self._row_gap = max(0, int(row_gap))
@@ -1583,7 +1748,7 @@ class GridDelegate(QStyledItemDelegate):
 
         缓存键必须带 QIcon.cacheKey()：图标是异步加载的，条目先画占位图，
         真实图标到达后若仍命中旧纹理，卡片会永远停在占位图（曾导致
-        「大多数图标显示不出来」）。
+        「大多数图标显示不出来」）。缓存按 LRU 淘汰，不再整表清空。
         """
         dpr = self._view.devicePixelRatioF() or 1.0
         px = max(16, int(round(side * dpr / 4.0)) * 4)
@@ -1597,9 +1762,11 @@ class GridDelegate(QStyledItemDelegate):
                 pm = pm.scaled(px, px, Qt.KeepAspectRatio,
                                Qt.SmoothTransformation)
             pm.setDevicePixelRatio(dpr)
-            if len(self._tex) >= 320:
-                self._tex.clear()
+            while len(self._tex) >= self.TEX_MAX:
+                self._tex.popitem(last=False)
             self._tex[ck] = pm
+        else:
+            self._tex.move_to_end(ck)
         return pm
 
     @staticmethod
@@ -1676,6 +1843,16 @@ class GridDelegate(QStyledItemDelegate):
                     painter.drawRoundedRect(
                         slot.adjusted(0.5, 0.5, -0.5, -0.5), r, r)
 
+        # ---- 收藏（置顶）标记：图标右上角一颗小星 ----
+        if index.data(Qt.ItemDataRole.UserRole + 4):
+            star = qcolor(t["ACCENT"])
+            star.setAlphaF(0.92)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(star)
+            cx = rect.center().x() + self._icon / 2.0 + 3.0
+            cy = icon_top + 5.0
+            painter.drawPath(self._star_path(cx, cy, 6.4))
+
         # ---- 名称（最多两行，居中）----
         text = option.text
         text_y = icon_top + self._icon + 8.0
@@ -1692,6 +1869,22 @@ class GridDelegate(QStyledItemDelegate):
                                  Qt.AlignHCenter | Qt.AlignTop, line)
 
         painter.restore()
+
+    @staticmethod
+    def _star_path(cx, cy, r):
+        """五角星路径（字体的 ★ 在部分机器上会掉字形，直接画更稳）。"""
+        path = QPainterPath()
+        for i in range(10):
+            ang = -math.pi / 2.0 + i * math.pi / 5.0
+            rr = r if i % 2 == 0 else r * 0.44
+            x = cx + rr * math.cos(ang)
+            y = cy + rr * math.sin(ang)
+            if i == 0:
+                path.moveTo(x, y)
+            else:
+                path.lineTo(x, y)
+        path.closeSubpath()
+        return path
 
 
 class VoiceBars(QWidget):
@@ -2217,6 +2410,340 @@ class RulesEditor(QWidget):
         self.cb_category.blockSignals(False)
 
 
+class HealthCheck(QCheckBox):
+    """体检清单用的自绘勾选框：圆角方块 + 手绘对勾。
+
+    原生指示器在深色主题下是系统白框，和整体视觉割裂；这里全部自绘，
+    选中态用品牌色 + 白色对勾，未选中态跟随主题边框。
+    """
+
+    BOX = 18.0
+
+    def __init__(self, text="", tokens=None, parent=None):
+        super().__init__(text, parent)
+        self._t = tokens or {}
+        self._hover = False
+        self.setCursor(Qt.PointingHandCursor)
+        self.setAttribute(Qt.WA_Hover, True)
+        # 显式保存字体：QSS 的 * 规则会覆盖 setFont，绘制时不能只信 self.font()
+        self._font = ui_font(13, QFont.DemiBold if text else QFont.Normal)
+        self.setFont(self._font)
+        self.setFixedHeight(20)
+
+    def enterEvent(self, e):
+        self._hover = True
+        self.update()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self._hover = False
+        self.update()
+        super().leaveEvent(e)
+
+    def hitButton(self, pos):
+        return self.rect().contains(pos)
+
+    def sizeHint(self):
+        fm = QFontMetrics(self._font)
+        w = int(self.BOX) + (9 + fm.horizontalAdvance(self.text())
+                             if self.text() else 0)
+        return QSize(w, 20)
+
+    def paintEvent(self, e):
+        t = self._t
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        box = self.BOX
+        x, y = 1.0, (self.height() - box) / 2.0
+        if self.isChecked():
+            p.setPen(Qt.NoPen)
+            p.setBrush(qcolor(t.get("ACCENT", ACCENT)))
+            p.drawRoundedRect(QRectF(x, y, box, box), 5, 5)
+            pen = QPen(qcolor(t.get("ACCENT_TEXT", "#ffffff")), 2.0)
+            pen.setCapStyle(Qt.RoundCap)
+            pen.setJoinStyle(Qt.RoundJoin)
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            p.drawPolyline([QPointF(x + 4.4, y + 9.2),
+                            QPointF(x + 7.5, y + 12.1),
+                            QPointF(x + 13.2, y + 5.9)])
+        else:
+            border = qcolor(t.get("TEXT2", "#888888")) if self._hover \
+                else qcolor(t.get("BORDER", "#555555"))
+            p.setPen(QPen(border, 1.3))
+            p.setBrush(qcolor(t.get("SURFACE", "#222222")))
+            p.drawRoundedRect(QRectF(x + 0.5, y + 0.5, box - 1, box - 1),
+                              5, 5)
+        if self.text():
+            p.setFont(self._font)
+            p.setPen(qcolor(t.get("TEXT", "#ffffff")))
+            p.drawText(QRectF(box + 9, 0, self.width() - box - 9,
+                              self.height()),
+                       Qt.AlignVCenter | Qt.AlignLeft, self.text())
+        p.end()
+
+
+class HealthRow(QWidget):
+    """体检清单里的一行：勾选框 + 图标 + 名称 + 原因。"""
+
+    changed = Signal()
+
+    def __init__(self, item, hint, icon, tokens=None, checked=False,
+                 parent=None):
+        super().__init__(parent)
+        self.item = item
+        self.setObjectName("healthRow")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self.setFixedHeight(46)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 0, 12, 0)
+        lay.setSpacing(10)
+        self.cb = HealthCheck("", tokens, self)
+        self.cb.setChecked(bool(checked))
+        self.cb.toggled.connect(lambda _=False: self.changed.emit())
+        lay.addWidget(self.cb)
+        pic = QLabel()
+        pic.setFixedSize(26, 26)
+        pic.setScaledContents(True)
+        if icon is not None and not icon.isNull():
+            pic.setPixmap(icon.pixmap(52, 52))
+        lay.addWidget(pic)
+        name = QLabel(item.name)
+        name.setObjectName("healthName")
+        name.setToolTip(item.path)
+        lay.addWidget(name, 1)
+        hint_label = QLabel(hint)
+        hint_label.setObjectName("healthHint")
+        lay.addWidget(hint_label)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def set_checked(self, on):
+        self.cb.setChecked(bool(on))
+
+    def is_checked(self):
+        return self.cb.isChecked()
+
+    def mouseReleaseEvent(self, e):
+        # 点行内空白/文字也能勾选；点在勾选框上时交给它自己处理
+        if e.button() == Qt.LeftButton and \
+                not self.cb.geometry().contains(e.position().toPoint()):
+            self.cb.toggle()
+        super().mouseReleaseEvent(e)
+
+
+class HealthDialog(QDialog):
+    """桌面体检：失效快捷方式 / 久未使用 / 同名重复，勾选后批量处理。"""
+
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self._rows = []
+        self.setWindowTitle("桌面体检")
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setModal(True)
+        self.setMinimumSize(680, 500)
+        self.resize(780, 640)
+
+        root = QFrame()
+        root.setObjectName("dlgRoot")
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(1, 1, 1, 1)
+        outer.setSpacing(0)
+
+        bar = TitleBar(self)
+        bar.setFixedHeight(58)
+        bl = QHBoxLayout(bar)
+        bl.setContentsMargins(18, 0, 12, 0)
+        bl.setSpacing(12)
+        logo = QLabel()
+        logo.setPixmap(icons.app_icon().pixmap(30, 30))
+        logo.setFixedSize(30, 30)
+        logo.setScaledContents(True)
+        title = QLabel("桌面体检")
+        title.setObjectName("dlgTitle")
+        self.btn_close = QPushButton()
+        self.btn_close.setObjectName("titleBtn")
+        self.btn_close.setProperty("isClose", True)
+        self.btn_close.setFixedSize(34, 34)
+        self.btn_close.setIconSize(QSize(18, 18))
+        self.btn_close.setToolTip("关闭")
+        self.btn_close.setCursor(Qt.PointingHandCursor)
+        self.btn_close.clicked.connect(self.reject)
+        bl.addWidget(logo)
+        bl.addWidget(title)
+        bl.addStretch(1)
+        bl.addWidget(self.btn_close)
+        outer.addWidget(bar)
+
+        body = QWidget()
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(18, 10, 18, 16)
+        lay.setSpacing(10)
+        self.summary = QLabel("")
+        self.summary.setObjectName("healthSummary")
+        self.summary.setWordWrap(True)
+        lay.addWidget(self.summary)
+
+        self.scroll = QScrollArea()
+        self.scroll.setObjectName("healthScroll")
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.setAttribute(Qt.WA_TranslucentBackground)
+        self.scroll.viewport().setAutoFillBackground(False)
+        self.list_host = QWidget()
+        self.list_host.setAttribute(Qt.WA_TranslucentBackground)
+        self.list_lay = QVBoxLayout(self.list_host)
+        self.list_lay.setContentsMargins(0, 0, 4, 0)
+        self.list_lay.setSpacing(5)
+        self.scroll.setWidget(self.list_host)
+        lay.addWidget(self.scroll, 1)
+
+        foot = QHBoxLayout()
+        foot.setSpacing(8)
+        self.sel_label = QLabel("未选择项目")
+        self.sel_label.setObjectName("healthSummary")
+        foot.addWidget(self.sel_label)
+        foot.addStretch(1)
+        self.btn_rescan = QPushButton("重新检查")
+        self.btn_rescan.setObjectName("btnCreate")
+        self.btn_rescan.clicked.connect(self.reload)
+        self.btn_assign = QPushButton("归入「待清理」")
+        self.btn_assign.setObjectName("btnCreate")
+        self.btn_assign.clicked.connect(self._on_assign)
+        self.btn_delete = QPushButton("删除到回收站")
+        self.btn_delete.setObjectName("btnPrimary")
+        self.btn_delete.clicked.connect(self._on_delete)
+        for b in (self.btn_rescan, self.btn_assign, self.btn_delete):
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFixedHeight(36)
+            foot.addWidget(b)
+        lay.addLayout(foot)
+        outer.addWidget(body, 1)
+
+        wrap = QVBoxLayout(self)
+        wrap.setContentsMargins(0, 0, 0, 0)
+        wrap.addWidget(root)
+
+        self.reload()
+
+    # ---------- 内容 ----------
+    def _clear(self):
+        self._rows = []
+        while self.list_lay.count():
+            item = self.list_lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+
+    def reload(self):
+        self._clear()
+        report = self.win.build_health_report()
+        invalid = report.get("invalid") or []
+        unused = report.get("unused") or []
+        dups = report.get("duplicates") or []
+        total = len(invalid) + len(unused) + len(dups)
+        if total:
+            self.summary.setText(
+                "发现 %d 个可整理的项目（失效 %d · 久未使用 %d · 重复 %d）。"
+                "收藏（置顶）的项目不参与「久未使用」判定，文件夹不在检查范围内。"
+                % (total, len(invalid), len(unused), len(dups)))
+        else:
+            self.summary.setText("桌面很干净，没有发现失效、久未使用或重复的项目。")
+
+        if invalid:
+            self._add_section(
+                "失效的快捷方式（%d）" % len(invalid),
+                [(it, "目标不存在") for it in invalid], True)
+        if unused:
+            self._add_section(
+                "%d 天未使用（%d）" % (HEALTH_UNUSED_DAYS, len(unused)),
+                [(it, "%d 天未使用" % days) for it, days in unused], False)
+        if dups:
+            self._add_section(
+                "重复项（%d）" % len(dups),
+                [(it, "另有 %d 个指向同一程序" % n) for it, n in dups], False)
+        if not total:
+            empty = QLabel("没有需要处理的项目")
+            empty.setObjectName("healthEmpty")
+            empty.setAlignment(Qt.AlignCenter)
+            self.list_lay.addWidget(empty, 1)
+        self.list_lay.addStretch(1)
+        self._sync_footer()
+
+    def _add_section(self, title, entries, checked):
+        head = HealthCheck(title, self.win._tokens, self.list_host)
+        self.list_lay.addSpacing(4)
+        self.list_lay.addWidget(head)
+        rows = []
+        for it, hint in entries:
+            icon = None
+            try:
+                icon = icons.icon_for_item(it, self.win.icon_cache)
+            except Exception:
+                icon = None
+            row = HealthRow(it, hint, icon, tokens=self.win._tokens,
+                            checked=checked, parent=self.list_host)
+            row.changed.connect(self._sync_footer)
+            self.list_lay.addWidget(row)
+            rows.append(row)
+            self._rows.append(row)
+        head.setChecked(all(r.is_checked() for r in rows))
+        head.toggled.connect(
+            lambda on, rs=rows: [r.set_checked(on) for r in rs])
+
+    def _checked_items(self):
+        # 同一项目可能同时出现在「久未使用」和「重复项」里，按 key 去重
+        out, seen = [], set()
+        for r in self._rows:
+            if r.is_checked() and r.item.key not in seen:
+                seen.add(r.item.key)
+                out.append(r.item)
+        return out
+
+    def _sync_footer(self):
+        n = len(self._checked_items())
+        self.sel_label.setText("已选 %d 项" % n if n else "未选择项目")
+        for b in (self.btn_assign, self.btn_delete):
+            b.setEnabled(n > 0)
+        self.btn_delete.setText("删除到回收站（%d）" % n if n
+                                else "删除到回收站")
+
+    # ---------- 动作 ----------
+    def _on_assign(self):
+        items = self._checked_items()
+        if not items:
+            return
+        self.win._assign_many(items, "待清理")
+        self.accept()
+
+    def _on_delete(self):
+        items = self._checked_items()
+        if not items:
+            return
+        if self.win._delete_items(items):
+            self.accept()
+
+    # ---------- 窗口 ----------
+    def showEvent(self, e):
+        parent = self.parent()
+        c = parent._tokens["TEXT2"] if parent \
+            and hasattr(parent, "_tokens") else "#aaaaaa"
+        self.btn_close.setIcon(line_icon("close", c))
+        self.setWindowOpacity(0.0)
+        animate_value(self, 0.0, 1.0, 160, self.setWindowOpacity)
+        super().showEvent(e)
+
+    def nativeEvent(self, eventType, message):
+        if eventType == "windows_generic_MSG":
+            hit = nc_hit_test(self, message)
+            if hit is not None:
+                return True, hit
+        return super().nativeEvent(eventType, message)
+
+
 class RulesDialog(QDialog):
     """独立的关键词规则窗口（内容复用 RulesEditor，改动即时生效）。"""
 
@@ -2381,8 +2908,8 @@ class ThemeSwatch(QWidget):
         self._selected = False
         self._hover = 0.0
         self._anim = None
-        # 114×78：五个一行恰好放进设置页视口（126 宽会横向溢出被裁）
-        self.setFixedSize(114, 78)
+        # 96×78：六个一行放进设置页 640px 的卡片内宽（6×96 + 5×10 = 626）
+        self.setFixedSize(96, 78)
         self.setCursor(Qt.PointingHandCursor)
         self.setAttribute(Qt.WA_Hover, True)
         self.setToolTip("切换到「%s」主题" % name)
@@ -2428,21 +2955,25 @@ class ThemeSwatch(QWidget):
             p.setPen(QPen(qcolor(t["BORDER"]), 1))
         p.drawRoundedRect(r, 11, 11)
 
-        # 缩略示意：侧栏条 + 两张卡片 + 强调色圆点
+        # 缩略示意：侧栏条 + 两张卡片 + 强调色圆点（按卡片宽度均分，6 张一行也不挤）
         p.setPen(Qt.NoPen)
+        pad, gap = 10.0, 5.0
+        bw = (r.width() - pad * 2 - gap * 2) / 3.0
+        top = r.top() + 12
         p.setBrush(qcolor(th["SURFACE"]))
-        p.drawRoundedRect(QRectF(r.left() + 12, r.top() + 12, 26, 40), 6, 6)
+        p.drawRoundedRect(QRectF(r.left() + pad, top, bw, 40), 6, 6)
+        x2 = r.left() + pad + bw + gap
         p.setBrush(qcolor(th["SURFACE2"]))
-        p.drawRoundedRect(QRectF(r.left() + 46, r.top() + 12, 26, 26), 6, 6)
-        p.drawRoundedRect(QRectF(r.left() + 78, r.top() + 12, 26, 26), 6, 6)
+        p.drawRoundedRect(QRectF(x2, top, bw, 26), 6, 6)
+        p.drawRoundedRect(QRectF(x2 + bw + gap, top, bw, 26), 6, 6)
         p.setBrush(qcolor(th["ACCENT"]))
-        p.drawEllipse(QPointF(r.left() + 59, r.top() + 52), 5.5, 5.5)
+        p.drawEllipse(QPointF(x2 + bw / 2.0, top + 40), 5.5, 5.5)
 
         p.setFont(ui_font(12.5, QFont.DemiBold if self._selected
                           else QFont.Normal))
         p.setPen(qcolor(th["TEXT"]))
-        p.drawText(QRectF(r.left() + 12, r.bottom() - 22,
-                          r.width() - 24, 18),
+        p.drawText(QRectF(r.left() + pad, r.bottom() - 22,
+                          r.width() - pad * 2, 18),
                    Qt.AlignLeft | Qt.AlignVCenter, self.name)
         p.end()
 
@@ -2656,6 +3187,39 @@ class SettingsDialog(QDialog):
     # ---------------- 通用 ----------------
     def _page_general(self):
         page, lay = self._page("通用")
+
+        # ---- 版本与更新 ----
+        cl0 = self._card(lay)
+        self._label(cl0, "版本")
+        self.lb_version = QLabel("")
+        self.lb_version.setObjectName("setStatus")
+        self.lb_version.setWordWrap(True)
+        cl0.addWidget(self.lb_version)
+
+        row = QWidget()
+        row.setAttribute(Qt.WA_TranslucentBackground)
+        rh = QHBoxLayout(row)
+        rh.setContentsMargins(0, 0, 0, 0)
+        rh.setSpacing(12)
+        self.btn_check_update = QPushButton("检查更新")
+        self.btn_check_update.setObjectName("btnCreate")
+        self.btn_check_update.setCursor(Qt.PointingHandCursor)
+        self.btn_check_update.setFixedHeight(34)
+        self.btn_check_update.setToolTip(
+            "读取 GitHub 仓库的最新 Release / 标签 / 提交")
+        self.btn_check_update.clicked.connect(self._check_update_now)
+        rh.addWidget(self.btn_check_update)
+        rh.addStretch(1)
+        t_auto = QLabel("启动时自动检查更新")
+        t_auto.setObjectName("setRowTitle")
+        rh.addWidget(t_auto)
+        self.sw_auto_update = ToggleSwitch(self._tokens_fn)
+        self.sw_auto_update.setChecked(
+            bool(self.cfg.data.get("auto_update", True)))
+        self.sw_auto_update.toggled.connect(self._toggle_auto_update)
+        rh.addWidget(self.sw_auto_update, 0, Qt.AlignVCenter)
+        cl0.addWidget(row)
+
         cl = self._card(lay)
         self.sw_autostart = self._switch_row(
             cl, "开机自启动", autostart.is_enabled(), self._toggle_autostart)
@@ -2668,6 +3232,32 @@ class SettingsDialog(QDialog):
         self.le_wake.setEnabled(self.cfg.wake_enabled())
         lay.addStretch(1)
         return page
+
+    def _check_update_now(self):
+        """设置页里的立即检查：关闭设置再查，避免两个对话框叠在一起。"""
+        self.accept()
+        self.win._check_updates(manual=True)
+
+    def _toggle_auto_update(self, checked):
+        self.cfg.data["auto_update"] = bool(checked)
+        self.cfg.save()
+        self.win.toast.show_message(
+            "启动时自动检查更新已%s" % ("开启" if checked else "关闭"), 1800)
+
+    def _refresh_version(self):
+        if not hasattr(self, "lb_version"):
+            return
+        text = "当前版本 %s" % version.version_text()
+        try:
+            ts = int(self.cfg.data.get("last_update_check") or 0)
+        except (TypeError, ValueError):
+            ts = 0
+        if ts:
+            text += "　·　上次检查 %s" % time.strftime(
+                "%Y-%m-%d %H:%M", time.localtime(ts))
+        else:
+            text += "　·　尚未检查更新"
+        self.lb_version.setText(text)
 
     def _toggle_autostart(self, checked):
         if not self.win._toggle_autostart(checked):
@@ -2889,6 +3479,15 @@ class SettingsDialog(QDialog):
         if hasattr(self, "btn_new_cat"):
             self.btn_new_cat.setIcon(
                 line_icon("plus", self.win._tokens["TEXT"], 14))
+        if hasattr(self, "btn_check_update"):
+            self.btn_check_update.setIcon(
+                line_icon("refresh", self.win._tokens["TEXT"], 14))
+            self.btn_check_update.setIconSize(QSize(14, 14))
+            self.sw_auto_update.blockSignals(True)
+            self.sw_auto_update.setChecked(
+                bool(self.cfg.data.get("auto_update", True)))
+            self.sw_auto_update.blockSignals(False)
+        self._refresh_version()
         for name, sw in getattr(self, "_swatches", {}).items():
             sw.set_selected(name == self.win._theme_name)
             sw.update()          # 主题切换后按新 token 重绘描边
@@ -2929,6 +3528,223 @@ def disable_menu_fade():
             QApplication.setEffectEnabled(Qt.UI_FadeMenu, False)
     except Exception:
         pass
+
+
+class _UpdateWorker(QThread):
+    """后台查 GitHub：连不上时最多等十几秒，不能卡在主线程里。"""
+
+    done = Signal(object, str)      # (UpdateInfo | None, 错误文案)
+
+    def run(self):
+        try:
+            info = updater.check()
+        except Exception as e:
+            self.done.emit(None, str(e) or e.__class__.__name__)
+            return
+        self.done.emit(info, "")
+
+
+class _DownloadWorker(QThread):
+    """后台下载更新包（几十~上百 MB，必须离开主线程）。"""
+
+    progress = Signal(int, int)
+    finished_ok = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, url, dest):
+        super().__init__()
+        self._url = url
+        self._dest = dest
+
+    def run(self):
+        try:
+            updater.download(
+                self._url, self._dest,
+                progress=lambda d, t: self.progress.emit(int(d), int(t)))
+        except Exception as e:
+            self.failed.emit(str(e) or e.__class__.__name__)
+            return
+        self.finished_ok.emit(self._dest)
+
+
+class UpdateDialog(QDialog):
+    """软件更新提示：版本对比 + 更新说明 + 前往下载 / 自动更新。"""
+
+    def __init__(self, window, info):
+        super().__init__(window)
+        self.win = window
+        self.info = info
+        self.setWindowTitle("软件更新")
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setModal(False)
+        self.setMinimumSize(580, 470)
+        self.resize(620, 540)
+
+        root = QFrame()
+        root.setObjectName("dlgRoot")
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(1, 1, 1, 1)
+        outer.setSpacing(0)
+
+        # ---- 标题栏 ----
+        bar = TitleBar(self)
+        bar.setFixedHeight(58)
+        bl = QHBoxLayout(bar)
+        bl.setContentsMargins(18, 0, 12, 0)
+        bl.setSpacing(12)
+        logo = QLabel()
+        logo.setPixmap(icons.app_icon().pixmap(30, 30))
+        logo.setFixedSize(30, 30)
+        logo.setScaledContents(True)
+        t = QLabel("软件更新")
+        t.setObjectName("dlgTitle")
+        self.btn_close = QPushButton()
+        self.btn_close.setObjectName("titleBtn")
+        self.btn_close.setProperty("isClose", True)
+        self.btn_close.setFixedSize(34, 34)
+        self.btn_close.setIconSize(QSize(18, 18))
+        self.btn_close.setToolTip("关闭")
+        self.btn_close.setCursor(Qt.PointingHandCursor)
+        self.btn_close.clicked.connect(self.close)
+        bl.addWidget(logo)
+        bl.addWidget(t)
+        bl.addStretch(1)
+        bl.addWidget(self.btn_close)
+        outer.addWidget(bar)
+
+        # ---- 正文 ----
+        body = QWidget()
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(22, 6, 22, 18)
+        lay.setSpacing(12)
+
+        self.lb_title = QLabel("发现新版本 %s" % info.version)
+        self.lb_title.setObjectName("setPageTitle")
+        lay.addWidget(self.lb_title)
+
+        meta = "当前版本 %s" % version.version_text()
+        if info.date:
+            meta += "　·　发布 %s" % info.date
+        if info.source == "commit":
+            meta += "　·　开发分支"
+        self.lb_meta = QLabel(meta)
+        self.lb_meta.setObjectName("setStatus")
+        lay.addWidget(self.lb_meta)
+
+        card = QFrame()
+        card.setObjectName("setCard")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(16, 14, 16, 14)
+        cl.setSpacing(8)
+        cap = QLabel("更新内容")
+        cap.setObjectName("setRowTitle")
+        cl.addWidget(cap)
+
+        self.lb_notes = QLabel(self._clean_notes(info.notes))
+        self.lb_notes.setObjectName("setStatus")
+        self.lb_notes.setTextFormat(Qt.PlainText)   # Release 正文按纯文本显示
+        self.lb_notes.setWordWrap(True)
+        self.lb_notes.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.lb_notes.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        scroll = QScrollArea()
+        scroll.setObjectName("rulesScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setAttribute(Qt.WA_TranslucentBackground)
+        scroll.viewport().setAutoFillBackground(False)
+        scroll.setMinimumHeight(150)
+        scroll.setWidget(self.lb_notes)
+        cl.addWidget(scroll, 1)
+        lay.addWidget(card, 1)
+
+        self.lb_status = QLabel("")
+        self.lb_status.setObjectName("setStatus")
+        self.lb_status.setWordWrap(True)
+        lay.addWidget(self.lb_status)
+
+        # ---- 按钮 ----
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        self.btn_install = QPushButton("自动更新并重启")
+        self.btn_install.setObjectName("btnPrimary")
+        self.btn_install.setCursor(Qt.PointingHandCursor)
+        self.btn_install.setFixedHeight(36)
+        self.btn_install.setToolTip("下载更新包，退出后自动替换并重新启动")
+        self.btn_install.clicked.connect(
+            lambda: self.win._install_update(self.info))
+        self.btn_download = QPushButton("前往下载")
+        self.btn_download.setObjectName("btnCreate")
+        self.btn_download.setCursor(Qt.PointingHandCursor)
+        self.btn_download.setFixedHeight(36)
+        self.btn_download.clicked.connect(
+            lambda: self.win._open_update_page(self.info))
+        self.btn_later = QPushButton("稍后提醒")
+        self.btn_later.setCursor(Qt.PointingHandCursor)
+        self.btn_later.setFixedHeight(36)
+        self.btn_later.clicked.connect(self._later)
+        can_auto = self.win._can_auto_install(info)
+        self.btn_install.setVisible(can_auto)
+        if not can_auto:
+            self.btn_download.setObjectName("btnPrimary")
+            self.btn_download.style().unpolish(self.btn_download)
+            self.btn_download.style().polish(self.btn_download)
+        row.addWidget(self.btn_install)
+        row.addStretch(1)
+        row.addWidget(self.btn_later)
+        row.addWidget(self.btn_download)
+        lay.addLayout(row)
+        outer.addWidget(body, 1)   # body 必须挂进 root，否则子控件会被析构
+
+        wrap = QVBoxLayout(self)
+        wrap.setContentsMargins(0, 0, 0, 0)
+        wrap.addWidget(root)
+
+    @staticmethod
+    def _clean_notes(text):
+        """把 Release 正文的 Markdown 粗略转成纯文本（标题井号、**、反引号）。"""
+        import re
+        t = (text or "").strip()
+        t = re.sub(r"^#{1,6}\s*", "", t, flags=re.M)
+        t = t.replace("**", "").replace("`", "")
+        t = re.sub(r"\n{3,}", "\n\n", t).strip()
+        if len(t) > 4000:
+            t = t[:4000].rstrip() + "…"
+        return t or "本次更新没有填写说明。"
+
+    def _later(self):
+        self.win._dismiss_update(self.info)
+        self.close()
+
+    def set_busy(self, busy, text=""):
+        for b in (self.btn_install, self.btn_download, self.btn_later):
+            b.setEnabled(not busy)
+        if text:
+            self.lb_status.setText(text)
+
+    def set_progress(self, done, total):
+        mb = done / 1048576.0
+        if total > 0:
+            self.lb_status.setText("正在下载更新包 %d%%（%.1f / %.1f MB）"
+                                   % (done * 100 // total, mb,
+                                      total / 1048576.0))
+        else:
+            self.lb_status.setText("正在下载更新包 %.1f MB" % mb)
+
+    def showEvent(self, e):
+        t = self.win._tokens
+        self.btn_close.setIcon(line_icon("close", t["TEXT2"]))
+        self.setWindowOpacity(0.0)
+        animate_value(self, 0.0, 1.0, 160, self.setWindowOpacity)
+        super().showEvent(e)
+
+    def nativeEvent(self, eventType, message):
+        if eventType == "windows_generic_MSG":
+            hit = nc_hit_test(self, message)
+            if hit is not None:
+                return True, hit
+        return super().nativeEvent(eventType, message)
 
 
 class RoundedMenu(QMenu):
@@ -3018,10 +3834,20 @@ class MainWindow(QMainWindow):
         self._voice_worker = None
         self._voice_pulse = None
         self._voice_idle = None        # 闲置释放识别模型（约 300MB）
+        self._update_worker = None     # 检查更新线程
+        self._download_worker = None   # 更新包下载线程
+        self._update_dialog = None
         self._thumb_worker = None      # 图片/视频封面后台线程
-        self._thumb_icons = {}         # item.key -> QIcon（封面）
+        # key -> QIcon；按显示尺寸缩放的封面（不再常驻 320px 全尺寸：
+        # 100 张图就是 40MB，缩到 2×图标尺寸后只要几 MB），LRU 上限 240
+        self._thumb_icons = OrderedDict()
+        self._thumb_cap = 240
         self._thumb_pending = set()    # 已排队/生成中的封面
         self._thumb_failed = set()     # 解码失败的 key：别在每次刷新时反复重试
+        # 封面按「2×图标尺寸」生成：高 DPI 下 QIcon 还要再放大一次，
+        # 2.1 倍是两条绘制路径（GPU 纹理 / 普通 pixmap）的共同上限
+        self._thumb_px = max(96, min(thumbnails.THUMB_PX,
+                                     int(round(self._icon_size * 2.1))))
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(90)
@@ -3067,10 +3893,15 @@ class MainWindow(QMainWindow):
         # 语音唤醒：启用状态下随程序常驻监听（延迟启动，避免拖慢开屏）
         if self.cfg.wake_enabled():
             QTimer.singleShot(1800, self._start_wake)
+        # 启动后自动检查更新（后台线程，不阻塞开屏；自启实例晚一点再查，
+        # 避免一开机就在桌面中央弹窗）
+        QTimer.singleShot(15000 if "--autostart" in sys.argv else 3200,
+                          self._auto_check_update)
         # 托盘「退出」直接 QApplication.quit，不走 closeEvent，这里兜底收线程
         app = QApplication.instance()
         if app is not None:
             app.aboutToQuit.connect(self._stop_thumb_worker)
+            app.aboutToQuit.connect(self._stop_update_workers)
 
     def _stop_thumb_worker(self):
         if self._thumb_worker is not None:
@@ -3124,6 +3955,7 @@ class MainWindow(QMainWindow):
         self.nav.groupToggled.connect(self._on_group_toggled)
         self.nav.orderChanged.connect(self._on_nav_order_changed)
         self.nav.topOrderChanged.connect(self._on_top_order_changed)
+        self.nav.itemsDropped.connect(self._on_nav_drop_items)
         self.nav.set_top_order(self.cfg.data.get("top_order"))
         sl.addWidget(self.nav, 1)
 
@@ -3147,6 +3979,9 @@ class MainWindow(QMainWindow):
 
         self.act_refresh = foot_row("__act_refresh__", "刷新桌面",
                                     "refresh", "重新扫描桌面", self.rescan)
+        self.act_health = foot_row("__act_health__", "桌面体检", "health",
+                                   "检查失效快捷方式、久未使用与重复项",
+                                   self._open_health)
         # 分类规则 / 主题外观 / 开机自启 已统一内嵌进「设置」二级菜单
         self.act_settings = foot_row("__act_settings__", "设置", "settings",
                                      "分类规则、主题外观、开机自启、图标大小、GPU 加速",
@@ -3261,7 +4096,7 @@ class MainWindow(QMainWindow):
         rlay.addWidget(head)
 
         # ---- 图标卡片网格 ----
-        self.grid = QListWidget()
+        self.grid = AppGrid()
         self.grid.setObjectName("appGrid")
         self.grid.setViewMode(QListWidget.IconMode)
         self.grid.setIconSize(QSize(self._icon_size, self._icon_size))
@@ -3269,16 +4104,19 @@ class MainWindow(QMainWindow):
         self._cell_w = GridDelegate.CARD_W
         self._cell_h = self._card_h()
         self.grid.setMovement(QListWidget.Static)
+        # QListView 在 movement=Static 时会顺手把 dragEnabled 关掉
+        # （见 Qt 源码 QListView::setMovement），这里恢复为「只出不进」
+        self.grid.setDragDropMode(QAbstractItemView.DragOnly)
         self.grid.setResizeMode(QListWidget.Adjust)
         self.grid.setWordWrap(True)
         self.grid.setTextElideMode(Qt.ElideRight)
         self.grid.setUniformItemSizes(True)
-        self.grid.setSelectionMode(QAbstractItemView.SingleSelection)
         self.grid.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.grid.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.grid.setContextMenuPolicy(Qt.CustomContextMenu)
         self.grid.itemDoubleClicked.connect(
             lambda lw: self.activate_item(lw.data(Qt.UserRole)))
+        self.grid.itemSelectionChanged.connect(self._update_selection_hint)
         self.grid.customContextMenuRequested.connect(self._grid_menu)
         self.grid.setItemDelegate(GridDelegate(
             self.grid, lambda: self._tokens, icon=self._icon_size,
@@ -3500,7 +4338,7 @@ class MainWindow(QMainWindow):
         self.nav.set_tokens(t)
         self.side_more_label.set_tokens(t)
         self.foot_divider.set_tokens(t)
-        for r in (self.act_refresh, self.act_settings):
+        for r in (self.act_refresh, self.act_health, self.act_settings):
             r.set_tokens(t)
         pal = self.search.palette()
         pal.setColor(QPalette.PlaceholderText, qcolor(t["TEXT2"]))
@@ -3571,6 +4409,11 @@ class MainWindow(QMainWindow):
                                            bar.setValue, on_end=_end)
 
     def _launch_selected(self):
+        selected = self._selected_items()
+        if len(selected) > 1:
+            self.toast.show_message(
+                f"已选中 {len(selected)} 项，回车只启动一个应用", 2000)
+            return
         lw = self.grid.currentItem()
         if lw is not None and (lw.flags() & Qt.ItemIsEnabled):
             self.activate_item(lw.data(Qt.UserRole))
@@ -3724,9 +4567,13 @@ class MainWindow(QMainWindow):
         act_show.triggered.connect(self._show_from_tray)
         act_scan = QAction("立即刷新", menu)
         act_scan.triggered.connect(self.rescan)
+        act_health = QAction("桌面体检…", menu)
+        act_health.triggered.connect(self._open_health)
+        act_update = QAction("检查更新", menu)
+        act_update.triggered.connect(lambda: self._check_updates(manual=True))
         act_quit = QAction("退出", menu)
         act_quit.triggered.connect(QApplication.quit)
-        for a in (act_show, act_scan):
+        for a in (act_show, act_scan, act_health, act_update):
             menu.addAction(a)
         menu.addSeparator()
         menu.addAction(act_quit)
@@ -4100,14 +4947,20 @@ class MainWindow(QMainWindow):
         # 文件夹视图保持「文件夹在前 + 名称」的资源管理器顺序，不按使用频率打乱；
         # 搜索结果已由 _search_items 按匹配度排好，不能再被使用频率覆盖
         if not in_folder and not q:
-            items.sort(key=lambda it: (-self.cfg.usage_count(it.key),
-                                       it.name.lower()))
+            # 收藏（置顶）最前，其次按启动次数、名称
+            items.sort(key=lambda it: (
+                0 if self.cfg.is_pinned(it.key) else 1,
+                self.cfg.pinned_rank(it.key),
+                -self.cfg.usage_count(it.key),
+                it.name.lower()))
 
         shown = crumb or title
+        self._section_base_text = shown
         title_changed = shown != self.section_title.text()
         self.section_title.setTextFormat(
             Qt.RichText if crumb else Qt.PlainText)
         self.section_title.setText(shown)
+        self._update_selection_hint()
         self.section_icon.setPixmap(
             self._section_pixmap(title, q, "文件夹" if in_folder else cur))
         self.btn_back.setVisible(in_folder)
@@ -4155,6 +5008,9 @@ class MainWindow(QMainWindow):
                 cached = self.icon_for(it)   # 文件夹图标是矢量绘制，直接给
             # 委托据此给封面描一道极淡的边（纯白截图否则看不出边界）
             lw.setData(Qt.ItemDataRole.UserRole + 3, thumb is not None)
+            # 收藏（置顶）标记：委托在卡片右上角画一颗星
+            lw.setData(Qt.ItemDataRole.UserRole + 4,
+                       self.cfg.is_pinned(it.key))
             if cached is not None:
                 lw.setIcon(cached)
             else:
@@ -4173,6 +5029,24 @@ class MainWindow(QMainWindow):
         self._apply_grid_metrics()
         if animate:
             self._fade_in_grid()
+
+    def _update_selection_hint(self):
+        """多选时在区块标题后追加「已选 N」，让批量操作有明确反馈。"""
+        base = getattr(self, "_section_base_text", "")
+        if not base or self._folder_stack:
+            return
+        n = len(self.grid.selectedItems())
+        text = f"{base}  ·  已选 {n}" if n > 1 else base
+        if self.section_title.text() != text:
+            self.section_title.setText(text)
+
+    def _selected_items(self):
+        out = []
+        for lw in self.grid.selectedItems():
+            it = lw.data(Qt.UserRole)
+            if it is not None:
+                out.append(it)
+        return out
 
     def _update_empty_state(self, title, tip, has_items):
         """空态：大号分类图标 + 标题 + 提示文字，整体视口居中。"""
@@ -4301,12 +5175,44 @@ class MainWindow(QMainWindow):
         if img is None or img.isNull():
             self._thumb_failed.add(key)     # 保留系统文件图标，不再重试
             return
+        px = self._thumb_px or thumbnails.THUMB_PX
+        if img.width() > px:                # 缓存是 320px，进内存前先缩到显示尺寸
+            img = img.scaled(px, px, Qt.KeepAspectRatio,
+                             Qt.SmoothTransformation)
         icon = QIcon(QPixmap.fromImage(img))
         self._thumb_icons[key] = icon
+        self._thumb_icons.move_to_end(key)
+        while len(self._thumb_icons) > self._thumb_cap:
+            self._thumb_icons.popitem(last=False)
         lw = self._grid_items.get(key)
         if lw is not None and lw.listWidget() is self.grid:
             lw.setData(Qt.ItemDataRole.UserRole + 3, True)
             lw.setIcon(icon)       # 委托纹理缓存带 cacheKey，会自动重画
+
+    def _thumb_need_px(self):
+        """封面在界面上真正需要的像素（GPU 纹理 1.05×DPR 与普通路径 2× 取大）。"""
+        dpr = 1.0
+        try:
+            dpr = float(self.grid.viewport().devicePixelRatioF() or 1.0)
+        except Exception:
+            pass
+        need = int(round(self._icon_size * max(2.0, 1.05 * dpr)))
+        return max(96, min(thumbnails.THUMB_PX, need))
+
+    def _drop_thumbs_for_resize(self, new_need):
+        """图标调大后旧封面不够清晰：清掉缓存的 QIcon，按新尺寸重取。
+
+        磁盘缓存里仍是 320px 原图，重取几乎是纯 IO，不会重新解码视频。
+        """
+        if new_need <= self._thumb_px + 8:
+            return False
+        self._thumb_px = new_need
+        if not self._thumb_icons and not self._thumb_pending:
+            return False
+        self._thumb_icons.clear()
+        self._thumb_pending.clear()
+        self._grid_sig = None
+        return True
 
     # ---------------- 操作 ----------------
     def launch(self, item):
@@ -4344,6 +5250,78 @@ class MainWindow(QMainWindow):
         self.refresh_grid(animate=True)
         self.toast.show_message("已恢复自动分类")
 
+    # ---------------- 批量整理 ----------------
+    def _after_bulk_change(self):
+        self._grid_sig = None
+        self.rebuild_nav()
+        self.refresh_grid(animate=True)
+
+    def _assign_many(self, items, category):
+        """批量归到同一分类（右键菜单 / 拖到侧栏共用），只写配置不碰文件。"""
+        items = [it for it in items if it is not None]
+        if not items:
+            return
+        if category not in self.cfg.categories():
+            self.cfg.add_category(category)
+        self.cfg.set_manual_many({it.key: category for it in items})
+        for it in items:
+            classifier.classify(it, self.cfg)
+        self._after_bulk_change()
+        if len(items) == 1:
+            self.toast.show_message(
+                "「%s」已归类到 %s" % (items[0].name[:12], category))
+        else:
+            self.toast.show_message(
+                "已将 %d 项归类到 %s" % (len(items), category), 2200)
+
+    def _restore_auto_many(self, items):
+        items = [it for it in items if it is not None]
+        if not items:
+            return
+        n = self.cfg.clear_manual_many([it.key for it in items])
+        for it in items:
+            classifier.classify(it, self.cfg)
+        self._after_bulk_change()
+        self.toast.show_message(
+            ("已恢复 %d 项的自动分类" % n) if n else "这些项目本来就是自动分类",
+            2200)
+
+    def _on_nav_drop_items(self, category, keys):
+        """把网格选中项拖到侧栏分类上松手。"""
+        wanted = set(keys or [])
+        items = [it for it in self.all_items if it.key in wanted]
+        if not items:
+            self.toast.show_message("这些项目不在桌面范围内，无法归类", 2200)
+            return
+        if category == PSEUDO_ALL:
+            self._restore_auto_many(items)
+        else:
+            self._assign_many(items, category)
+
+    def _toggle_pin(self, items):
+        """收藏（置顶）/ 取消收藏：批量时按「只要有一个未收藏就全部收藏」。"""
+        items = [it for it in items if it is not None]
+        if not items:
+            return
+        keys = [it.key for it in items]
+        pin = any(not self.cfg.is_pinned(k) for k in keys)
+        self.cfg.set_pinned_many(keys, pin)
+        self._grid_sig = None
+        self.refresh_grid(animate=False)
+        # 重排后保持这批复选，方便继续操作
+        for k in keys:
+            lw = self._grid_items.get(k)
+            if lw is not None:
+                lw.setSelected(True)
+        if pin:
+            self.toast.show_message(
+                ("已收藏「%s」" % items[0].name[:12]) if len(items) == 1
+                else ("已收藏 %d 项，置顶显示" % len(items)), 2000)
+        else:
+            self.toast.show_message(
+                ("已取消收藏「%s」" % items[0].name[:12]) if len(items) == 1
+                else ("已取消收藏 %d 项" % len(items)), 2000)
+
     # ---------------- 右键菜单 ----------------
     def _style_menu(self, menu):
         """圆角菜单去黑角的兜底：QSS 圆角外的四个角必须靠「无边框 +
@@ -4379,6 +5357,15 @@ class MainWindow(QMainWindow):
         if not lw or not (lw.flags() & Qt.ItemIsEnabled):
             return self._blank_menu(pos)
         it = lw.data(Qt.UserRole)
+        # 右键落在多选范围外：先切成只选它，避免「删除」误伤其他选中项
+        if not lw.isSelected():
+            self.grid.clearSelection()
+            lw.setSelected(True)
+            self.grid.setCurrentItem(lw)
+        selected = self._selected_items()
+        if len(selected) > 1:
+            return self._batch_menu(pos, selected)
+
         menu = RoundedMenu("", self)
         is_folder = it.type == "folder"
         in_folder = bool(self._folder_stack)
@@ -4387,7 +5374,7 @@ class MainWindow(QMainWindow):
         menu.addSeparator()
         act_loc = menu.addAction("在资源管理器中打开" if is_folder
                                  else "打开文件位置")
-        cat_menu = act_newcat = act_auto = None
+        cat_menu = act_newcat = act_auto = act_pin = None
         if not in_folder:
             # 文件夹内部条目没有分类归属，归类/恢复自动分类不适用
             menu.addSeparator()
@@ -4405,6 +5392,9 @@ class MainWindow(QMainWindow):
             cat_menu.addSeparator()
             act_newcat = cat_menu.addAction("新建分类并归入…")
             act_auto = menu.addAction("恢复自动分类")
+            act_pin = menu.addAction(
+                "取消收藏（置顶）" if self.cfg.is_pinned(it.key)
+                else "收藏（置顶）")
 
         menu.addSeparator()
         act_del = menu.addAction("删除")
@@ -4424,8 +5414,50 @@ class MainWindow(QMainWindow):
         elif act_auto is not None and chosen == act_auto \
                 and self.cfg.manual_of(it.key):
             self._restore_auto(it)
+        elif act_pin is not None and chosen == act_pin:
+            self._toggle_pin([it])
         elif chosen == act_del:
             self._delete_item(it)
+
+    def _batch_menu(self, pos, items):
+        """多选右键：归类 / 收藏 / 删除 N 项。"""
+        menu = RoundedMenu("", self)
+        head = menu.addAction("已选 %d 项" % len(items))
+        head.setEnabled(False)
+        in_folder = bool(self._folder_stack)
+        cat_menu = act_newcat = act_auto = act_pin = None
+        if not in_folder:
+            menu.addSeparator()
+            cat_menu = RoundedMenu("归类到…", menu)
+            menu.addMenu(cat_menu)
+            for cat in self._nav_visible_categories():
+                if cat == "未分类":
+                    continue
+                a = cat_menu.addAction(cat)
+                a.triggered.connect(
+                    lambda checked=False, c=cat: self._assign_many(items, c))
+            cat_menu.addSeparator()
+            act_newcat = cat_menu.addAction("新建分类并归入…")
+            act_auto = menu.addAction("恢复自动分类")
+            all_pinned = all(self.cfg.is_pinned(it.key) for it in items)
+            act_pin = menu.addAction("取消收藏（置顶）" if all_pinned
+                                     else "收藏（置顶）")
+        menu.addSeparator()
+        act_del = menu.addAction("删除 %d 项" % len(items))
+
+        chosen = self._menu_exec(menu, self.grid.viewport().mapToGlobal(pos))
+        if chosen is None:
+            return
+        if act_newcat is not None and chosen == act_newcat:
+            name, ok = QInputDialog.getText(self, "新建分类", "分类名称：")
+            if ok and name.strip() and self.cfg.add_category(name):
+                self._assign_many(items, name.strip())
+        elif act_auto is not None and chosen == act_auto:
+            self._restore_auto_many(items)
+        elif act_pin is not None and chosen == act_pin:
+            self._toggle_pin(items)
+        elif chosen == act_del:
+            self._delete_items(items)
 
     def _new_root_dir(self):
         """根视图下新建的目标目录：用户桌面（desktop_dirs 第一项）。"""
@@ -4443,6 +5475,7 @@ class MainWindow(QMainWindow):
         for kind, label in scanner.NEW_KINDS:
             acts[kind] = new_menu.addAction(label)
         menu.addSeparator()
+        act_select = menu.addAction("全选（Ctrl+A）")
         act_refresh = menu.addAction("刷新")
         target = self._folder_stack[-1] if self._folder_stack \
             else self._new_root_dir()
@@ -4450,6 +5483,9 @@ class MainWindow(QMainWindow):
         kind = next((k for k, a in acts.items() if a == chosen), None)
         if kind:
             self._create_new(target, kind)
+        elif chosen == act_select:
+            self.grid.selectAll()
+            self._update_selection_hint()
         elif chosen == act_refresh:
             self.rescan(silent=False, force=True)
             if self._folder_stack:
@@ -4487,47 +5523,77 @@ class MainWindow(QMainWindow):
 
         快捷方式(.lnk/.url)只删快捷方式本身，不动其指向的目标——
         与资源管理器行为一致。"""
-        if it is None:
-            return
-        if not os.path.exists(it.path) and not os.path.islink(it.path):
-            self.toast.show_message("文件已不存在，刷新后会自动消失")
-            return
-        if scanner.path_is_protected(it.path):
-            self.toast.show_message("该路径受保护，不能在这里删除")
-            return
-        if it.type == "folder":
-            msg = (f"确定删除文件夹「{it.name}」吗？\n"
-                   "整个文件夹（含全部内容）将移入回收站，可在回收站还原。")
+        return self._delete_items([it])
+
+    def _delete_items(self, items):
+        """批量删除（多选 / 体检共用）：一次确认、一次回收站调用。"""
+        items = [it for it in (items or []) if it is not None]
+        if not items:
+            return False
+        gone = [it for it in items
+                if not os.path.exists(it.path) and not os.path.islink(it.path)]
+        if gone:
+            self.toast.show_message(
+                ("「%s」已不存在，已跳过" % gone[0].name) if len(gone) == 1
+                else ("有 %d 个文件已不存在，已跳过" % len(gone)), 2400)
+            items = [it for it in items if it not in gone]
+        blocked = [it for it in items if scanner.path_is_protected(it.path)]
+        if blocked:
+            self.toast.show_message(
+                ("「%s」受保护，不能删除" % blocked[0].name)
+                if len(blocked) == 1
+                else ("有 %d 个系统路径受保护，已跳过" % len(blocked)), 2400)
+            items = [it for it in items if it not in blocked]
+        if not items:
+            return False
+
+        if len(items) == 1:
+            it = items[0]
+            if it.type == "folder":
+                msg = (f"确定删除文件夹「{it.name}」吗？\n"
+                       "整个文件夹（含全部内容）将移入回收站，可在回收站还原。")
+            else:
+                msg = f"确定删除「{it.name}」吗？\n文件将移入回收站，可在回收站还原。"
         else:
-            msg = f"确定删除「{it.name}」吗？\n文件将移入回收站，可在回收站还原。"
+            folders = sum(1 for it in items if it.type == "folder")
+            msg = f"确定删除选中的 {len(items)} 项吗？\n"
+            if folders:
+                msg += f"其中 {folders} 个文件夹会连同内部内容一起删除。\n"
+            msg += "全部移入回收站，可在回收站还原。"
         if QMessageBox.question(self, "删除", msg,
                                 QMessageBox.Yes | QMessageBox.No) \
                 != QMessageBox.Yes:
-            return
+            return False
         try:
             hwnd = int(self.winId())
         except Exception:
             hwnd = 0
-        if not scanner.recycle_to_bin([it.path], hwnd):
+        if not scanner.recycle_to_bin([it.path for it in items], hwnd):
             self.toast.show_message("删除失败：文件可能被占用或被系统拦截",
                                     2600)
-            return
-        # 配置同步：清掉该条目的手动归类与使用计数
-        self.cfg.forget_item(it.key)
+            return False
+        # 配置同步：清掉这些条目的手动归类、使用计数与收藏
+        self.cfg.forget_items([it.key for it in items])
         # 界面即时同步：先从列表摘除，不等指纹检测
-        try:
-            self.all_items.remove(it)
-        except ValueError:
-            pass
+        for it in items:
+            try:
+                self.all_items.remove(it)
+            except ValueError:
+                pass
+            self._item_pool.pop(it.key, None)
+            self._grid_items.pop(it.key, None)
         self.rebuild_nav()
         self._grid_sig = None
         if self._folder_stack:
             # 正在文件夹视图：目录内容变了，重读当前层
             self._reload_folder()
         self.refresh_grid()
-        self.toast.show_message("已删除「%s」" % it.name)
+        self.toast.show_message(
+            ("已删除「%s」" % items[0].name) if len(items) == 1
+            else ("已将 %d 项移入回收站" % len(items)), 2200)
         # 桌面顶层兜底（指纹变化才重建；面板里删的文件也会触发系统监听）
         self.rescan(silent=True, force=False)
+        return True
 
     def _nav_visible_categories(self):
         return [c for c in self.cfg.categories()
@@ -4598,6 +5664,59 @@ class MainWindow(QMainWindow):
             self._settings_dialog.refresh()
         self._settings_dialog.exec()
 
+    # ---------------- 桌面体检 ----------------
+    def _open_health(self):
+        HealthDialog(self).exec()
+
+    def build_health_report(self):
+        """体检数据：只看桌面第一层（文件夹里的东西由用户自己管理）。
+
+        - 失效：快捷方式有解析出的目标，但目标已不存在
+        - 久未使用：从未通过 Tidy 启动过时回退到快捷方式文件的修改时间
+        - 重复：多个条目解析到同一个目标路径
+        """
+        root = [it for it in self.all_items
+                if getattr(it, "level", 0) == 0]
+        invalid = [it for it in root
+                   if it.type == "shortcut" and it.target
+                   and not os.path.exists(it.target)]
+        invalid_ids = {id(it) for it in invalid}
+
+        now = time.time()
+        unused = []
+        for it in root:
+            if id(it) in invalid_ids or it.type == "folder":
+                continue
+            if self.cfg.is_pinned(it.key):   # 收藏的不建议清理
+                continue
+            last = self.cfg.last_used(it.key)
+            if last is None:
+                try:
+                    last = os.path.getmtime(it.path)
+                except OSError:
+                    continue
+            days = int((now - last) // 86400)
+            if days >= HEALTH_UNUSED_DAYS:
+                unused.append((it, days))
+        unused.sort(key=lambda pair: -pair[1])
+
+        groups = {}
+        for it in root:
+            if it.type == "folder" or id(it) in invalid_ids:
+                continue
+            target = (it.target or "").strip().lower()
+            if target:
+                groups.setdefault(target, []).append(it)
+        duplicates = []
+        for members in groups.values():
+            if len(members) < 2:
+                continue
+            members.sort(key=lambda it: it.name.lower())
+            for it in members[1:]:
+                duplicates.append((it, len(members) - 1))
+        return {"invalid": invalid, "unused": unused,
+                "duplicates": duplicates}
+
     def _card_h(self):
         return self._icon_size + GridDelegate.BASE_H + self._row_gap
 
@@ -4610,7 +5729,11 @@ class MainWindow(QMainWindow):
         self._icon_size = px
         self.grid.setIconSize(QSize(px, px))
         self._grid_delegate.set_icon_size(px)
+        # 调大图标后旧封面分辨率不够：清掉并按新尺寸重取（磁盘缓存仍在）
+        dropped = self._drop_thumbs_for_resize(self._thumb_need_px())
         self._relayout_cards()
+        if dropped:
+            self.refresh_grid()
 
     def _apply_row_gap(self, px, persist=True):
         """行间距：只改卡片高度，不动图标尺寸与纹理缓存。"""
@@ -4651,6 +5774,154 @@ class MainWindow(QMainWindow):
         else:
             self.toast.show_message("GPU 渲染加速已关闭", 1800)
 
+    # ---------------- 自动更新 ----------------
+    def _stop_update_workers(self):
+        """退出时给检查/下载线程一点收尾时间（它们不持有窗口对象）。"""
+        for attr in ("_update_worker", "_download_worker"):
+            w = getattr(self, attr, None)
+            if w is None:
+                continue
+            try:
+                if w.isRunning():
+                    w.wait(2000)
+            except RuntimeError:
+                pass
+
+    def _auto_check_update(self):
+        """启动后台检查：默认每 12 小时最多一次，同一版本「稍后」后 3 天内不再弹。"""
+        if os.environ.get("TIDY_NO_UPDATE"):
+            return
+        if not bool(self.cfg.data.get("auto_update", True)):
+            return
+        try:
+            last = float(self.cfg.data.get("last_update_check") or 0)
+        except (TypeError, ValueError):
+            last = 0.0
+        if time.time() - last < 12 * 3600:
+            return
+        self._check_updates(manual=False)
+
+    def _check_updates(self, manual=True):
+        """检查 GitHub 是否有新版本（后台线程，界面不卡）。"""
+        w = self._update_worker
+        if w is not None and w.isRunning():
+            if manual:
+                self.toast.show_message("正在检查更新，请稍候…", 1600)
+            return
+        if manual:
+            self.toast.show_message("正在检查更新…", 2200)
+        worker = _UpdateWorker()
+        worker.done.connect(
+            lambda info, err, m=manual: self._on_update_result(info, err, m))
+        self._update_worker = worker
+        worker.start()
+
+    def _on_update_result(self, info, error, manual):
+        worker, self._update_worker = self._update_worker, None
+        if worker is not None:
+            worker.deleteLater()
+        if error:
+            if manual:
+                self.toast.show_message("检查更新失败：%s" % error, 3600)
+            return
+        now = int(time.time())
+        self.cfg.data["last_update_check"] = now
+        self.cfg.save()
+        if info is None:
+            if manual:
+                self.toast.show_message(
+                    "已是最新版本 %s" % version.version_text(), 2200)
+            return
+        if not manual:
+            # 自动检查：用户点过「稍后」的同一个版本，3 天内不再打扰
+            skip = self.cfg.data.get("update_skip") or {}
+            try:
+                skipped_at = int(skip.get("at") or 0)
+            except (TypeError, ValueError):
+                skipped_at = 0
+            if skip.get("version") == info.version \
+                    and now - skipped_at < 3 * 86400:
+                return
+        self._show_update_dialog(info)
+
+    def _dismiss_update(self, info):
+        self.cfg.data["update_skip"] = {"version": info.version,
+                                        "at": int(time.time())}
+        self.cfg.save()
+
+    def _open_update_page(self, info):
+        QDesktopServices.openUrl(QUrl(info.url or updater.RELEASES_URL))
+        self._dismiss_update(info)
+        self.toast.show_message("已在浏览器打开下载页面", 2200)
+
+    def _show_update_dialog(self, info):
+        if self._update_dialog is not None:
+            try:
+                self._update_dialog.close()
+            except Exception:
+                pass
+        dlg = UpdateDialog(self, info)
+        self._update_dialog = dlg
+        dlg.finished.connect(lambda _=0: setattr(self, "_update_dialog", None))
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _can_auto_install(self, info):
+        """自动更新只在「打包成 exe + Release 带 exe 资产」时可用。"""
+        return bool(getattr(sys, "frozen", False) and info.asset_url)
+
+    def _install_update(self, info):
+        """下载更新包 → 交给 PowerShell 脚本等待退出后替换并重启。"""
+        if not self._can_auto_install(info):
+            self._open_update_page(info)
+            return
+        if self._download_worker is not None and self._download_worker.isRunning():
+            return
+        name = info.asset_name or "Tidy.exe"
+        dest = os.path.join(tempfile.gettempdir(), "TidyUpdate",
+                            os.path.basename(name))
+        dlg = self._update_dialog
+        if dlg is not None:
+            dlg.set_busy(True, "正在下载更新包…")
+        worker = _DownloadWorker(info.asset_url, dest)
+        worker.progress.connect(
+            lambda d, t: dlg and dlg.set_progress(d, t))
+        worker.finished_ok.connect(
+            lambda path: self._on_update_downloaded(path, info))
+        worker.failed.connect(lambda msg: self._on_update_failed(msg))
+        self._download_worker = worker
+        worker.start()
+
+    def _on_update_failed(self, msg):
+        worker, self._download_worker = self._download_worker, None
+        if worker is not None:
+            worker.deleteLater()
+        dlg = self._update_dialog
+        if dlg is not None:
+            dlg.set_busy(False, "下载失败：%s" % msg)
+        self.toast.show_message("更新包下载失败：%s" % msg, 4000)
+
+    def _on_update_downloaded(self, path, info):
+        worker, self._download_worker = self._download_worker, None
+        if worker is not None:
+            worker.deleteLater()
+        try:
+            if os.path.getsize(path) < 1024 * 1024:
+                raise updater.UpdateError("更新包不完整（文件过小）")
+            updater.install_and_restart(path, sys.executable, os.getpid())
+        except Exception as e:
+            dlg = self._update_dialog
+            if dlg is not None:
+                dlg.set_busy(False, "自动更新失败：%s，请手动下载" % e)
+            self.toast.show_message("自动更新失败：%s" % e, 4200)
+            return
+        dlg = self._update_dialog
+        if dlg is not None:
+            dlg.set_busy(True, "正在重启完成更新…")
+        self._dismiss_update(info)
+        QTimer.singleShot(600, QApplication.quit)
+
     # ---------------- 语音唤醒 ----------------
     def _start_wake(self):
         """后台常驻唤醒监听：面板隐藏/最小化时仍然工作。"""
@@ -4675,9 +5946,17 @@ class MainWindow(QMainWindow):
         try:
             w.requestInterruption()
             w.wait(wait_ms)
+            w.release()            # 丢掉识别器，模型才能真的被卸载
         except RuntimeError:
             pass
         w.deleteLater()
+        # 唤醒被关闭时顺手卸载 Vosk 模型（约 40MB）；临时让出麦克风不卸
+        if not self.cfg.wake_enabled():
+            try:
+                import voice as voice_mod
+                voice_mod.release_wake_model()
+            except Exception:
+                pass
 
     def _on_wake_state(self, state):
         if state in ("listening", "stopped"):

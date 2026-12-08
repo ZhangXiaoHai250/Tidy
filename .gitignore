@@ -29,3 +29,6 @@ _verify_*
 # 系统文件
 Thumbs.db
 desktop.ini
+
+# 扫描缓存（.lnk 目标解析结果，随机器不同，不入库）
+lnk_cache.json

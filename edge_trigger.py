@@ -143,9 +143,11 @@ class EdgeTrigger(QWidget):
         self._slide = _Tween(self, self._apply_slide, 180)
         self._fade = _Tween(self, self._apply_hover, 130)
 
-        # 待命呼吸脉冲：箭头 alpha 缓慢起伏（约 2.8s 周期），提示可交互
+        # 待命呼吸脉冲：箭头 alpha 缓慢起伏（约 2.8s 周期），提示可交互。
+        # 周期这么长，25fps 已经完全看不出台阶；8ms 会让这个 150×40 的小窗
+        # 每秒重绘 125 次，常驻空耗 CPU/GPU。
         self._pulse = QTimer(self)
-        self._pulse.setInterval(_anim_interval())
+        self._pulse.setInterval(40)
         self._pulse.timeout.connect(self._pulse_tick)
         self._pulse.start()
 
@@ -155,7 +157,8 @@ class EdgeTrigger(QWidget):
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tick)
-        self.timer.start(16)       # 高频轮询，避免快速移动鼠标时漏检
+        self.timer.start(33)       # 30Hz 轮询足够跟手：快速划过边缘也不会漏
+        self._last_pos = None
 
     # ---------------- 边缘几何 ----------------
     def _place(self, screen=None):
@@ -218,6 +221,7 @@ class EdgeTrigger(QWidget):
         self._slide.stop()
         self._place()
         self.move(*self._target_xy(False))
+        self._last_pos = None      # 换边后重新判定一次鼠标位置
         self.update()
 
     # ---------------- 动画 ----------------
@@ -251,7 +255,7 @@ class EdgeTrigger(QWidget):
     # ---------------- 探测 ----------------
     def _tick(self):
         self._fs_tick += 1
-        if self._fs_tick >= 62:        # 约 1 秒查一次全屏（16ms 轮询）
+        if self._fs_tick >= 30:        # 约 1 秒查一次全屏（33ms 轮询）
             self._fs_tick = 0
             self._check_fullscreen()
         if self._active or self._auto_hidden:
@@ -259,6 +263,10 @@ class EdgeTrigger(QWidget):
         pos = self._cursor_pos()
         if pos is None:
             return
+        # 鼠标没动就不重复做 screenAt / 边缘判定（这是常驻 CPU 的主要来源）
+        if pos == self._last_pos and not self._expanded:
+            return
+        self._last_pos = pos
         # 多屏跟随：鼠标换屏时把触发器搬到该屏对应边缘（保持收起态）
         scr = QApplication.screenAt(pos)
         if scr is not None and scr is not getattr(self, "_screen", None):
@@ -312,6 +320,7 @@ class EdgeTrigger(QWidget):
             self.hide()
         else:
             self.move(*self._target_xy(False))
+            self._last_pos = None      # 面板收起后重新判定，恢复滑出
             self.show()
 
     # ---------------- 交互 ----------------

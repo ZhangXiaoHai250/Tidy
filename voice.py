@@ -264,6 +264,18 @@ def release_engine():
     _sense_engine = None
 
 
+def release_wake_model(key="cn"):
+    """卸载 Vosk 唤醒模型（约 40MB）。
+
+    唤醒关闭后模型原本会一直躺在 _models 里，属于纯浪费；
+    关闭唤醒 / 退出时调用，下次开启会从磁盘重新加载（约 0.5s）。
+    """
+    model = _models.pop(key, None)
+    if model is not None:
+        del model
+    return True
+
+
 def available():
     if pyaudio_available() and (sense_available() or vosk_lib_available()):
         return True
@@ -595,6 +607,10 @@ class WakeWorker(QThread):
 
     def set_wake_word(self, word):
         self._wake = (word or "").strip() or config.WAKE_WORD_DEFAULT
+
+    def release(self):
+        """丢掉识别器引用；模型本身由 voice.release_wake_model 决定去留。"""
+        self._rec = None
 
     # ---- 内部 ----
     def _new_rec(self):

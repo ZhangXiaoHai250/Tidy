@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import time
 
 
 def app_dir():
@@ -160,6 +161,11 @@ class Config:
             "wake_enabled": False,
             "wake_word": WAKE_WORD_DEFAULT,
             "usage": {},    # {item_key: 启动次数}  用于「按使用频率排序」
+            "last_used": {},  # {item_key: unix 时间戳}  体检「久未使用」用
+            "pinned": [],   # 收藏（置顶）的 item_key，按收藏先后排序
+            # 自动更新：启动时后台查 GitHub，有新版本弹提示
+            "auto_update": True,
+            "last_update_check": 0,   # unix 时间戳，12 小时内不重复检查
         }
         self.load()
         # 旧配置缺项补齐（不覆盖用户已保存的值）
@@ -172,8 +178,19 @@ class Config:
         self.data.setdefault("wake_word", WAKE_WORD_DEFAULT)
         self.data.setdefault("trigger_edge", TRIGGER_EDGE_DEFAULT)
         self.data.setdefault("usage", {})
+        self.data.setdefault("last_used", {})
+        self.data.setdefault("pinned", [])
+        self.data.setdefault("auto_update", True)
+        self.data.setdefault("last_update_check", 0)
         if not isinstance(self.data.get("usage"), dict):
             self.data["usage"] = {}
+        if not isinstance(self.data.get("last_used"), dict):
+            self.data["last_used"] = {}
+        if not isinstance(self.data.get("pinned"), list):
+            self.data["pinned"] = []
+        # 去重并丢掉空 key，收藏顺序保持用户收藏先后
+        self.data["pinned"] = [k for k in dict.fromkeys(self.data["pinned"])
+                               if isinstance(k, str) and k]
         self.data["icon_size"] = self.clamp_icon(self.data["icon_size"])
         self.data["row_gap"] = self.clamp_gap(self.data["row_gap"])
         self.data["col_gap"] = self.clamp_col_gap(self.data["col_gap"])
@@ -409,21 +426,50 @@ class Config:
             self.data["manual"][key] = category
             self.save()
 
+    def set_manual_many(self, mapping):
+        """批量手动归类，一次落盘（拖到分类/体检归类走这里）。"""
+        if not mapping:
+            return
+        manual = self.data.setdefault("manual", {})
+        for key, category in mapping.items():
+            if key:
+                manual[key] = category
+        self.save()
+
     def clear_manual(self, key):
         if key in self.data["manual"]:
             del self.data["manual"][key]
             self.save()
 
+    def clear_manual_many(self, keys):
+        manual = self.data.setdefault("manual", {})
+        hit = [k for k in keys if k in manual]
+        if not hit:
+            return 0
+        for k in hit:
+            del manual[k]
+        self.save()
+        return len(hit)
+
     def forget_item(self, key):
         """条目被删除后清掉手动归类与使用计数，避免配置里残留无效 key。"""
-        if not key:
+        self.forget_items([key])
+
+    def forget_items(self, keys):
+        keys = {k for k in (keys or []) if k}
+        if not keys:
             return
         changed = False
-        if key in self.data.get("manual", {}):
-            del self.data["manual"][key]
-            changed = True
-        if key in self.data.get("usage", {}):
-            del self.data["usage"][key]
+        for field in ("manual", "usage", "last_used"):
+            data = self.data.get(field) or {}
+            hit = [k for k in keys if k in data]
+            for k in hit:
+                del data[k]
+                changed = True
+        pinned = self.data.get("pinned") or []
+        left = [k for k in pinned if k not in keys]
+        if len(left) != len(pinned):
+            self.data["pinned"] = left
             changed = True
         if changed:
             self.save()
@@ -436,13 +482,52 @@ class Config:
             return 0
 
     def bump_usage(self, key):
-        """启动一次 → 计数 +1（落盘）。返回新的次数。"""
+        """启动一次 → 计数 +1，同时记录最后使用时间（体检用）。"""
         if not key:
             return 0
         usage = self.data.setdefault("usage", {})
         usage[key] = self.usage_count(key) + 1
+        last = self.data.setdefault("last_used", {})
+        last[key] = int(time.time())
         self.save()
         return usage[key]
+
+    def last_used(self, key):
+        """最后一次启动的时间戳；从未启动过返回 None。"""
+        value = (self.data.get("last_used") or {}).get(key)
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    # ---------- 收藏 / 置顶 ----------
+    def is_pinned(self, key):
+        return bool(key) and key in (self.data.get("pinned") or [])
+
+    def pinned_rank(self, key):
+        """收藏顺序（越小越靠前）；未收藏返回一个很大的数。"""
+        try:
+            return (self.data.get("pinned") or []).index(key)
+        except ValueError:
+            return 10 ** 6
+
+    def set_pinned_many(self, keys, on):
+        """批量收藏 / 取消收藏，一次落盘；保持原有收藏顺序。"""
+        keys = [k for k in dict.fromkeys(keys or []) if k]
+        if not keys:
+            return
+        pinned = list(self.data.get("pinned") or [])
+        before = list(pinned)
+        if on:
+            for k in keys:
+                if k not in pinned:
+                    pinned.append(k)
+        else:
+            drop = set(keys)
+            pinned = [k for k in pinned if k not in drop]
+        if pinned != before:
+            self.data["pinned"] = pinned
+            self.save()
 
     # ---------- 关键词规则 ----------
     def rules(self):
