@@ -3375,12 +3375,34 @@ class SettingsDialog(QDialog):
         self.lb_gpu_state.setObjectName("setStatus")
         self.lb_gpu_state.setWordWrap(True)
         cl.addWidget(self.lb_gpu_state)
+
+        cl2 = self._card(lay)
+        self.sw_pause = self._switch_row(
+            cl2, "游戏 / 全屏视频时暂停边缘按钮",
+            self.cfg.pause_in_game(), self._toggle_pause_in_game)
+        self.lb_pause_state = QLabel(
+            "命中后箭头隐藏、轮询暂停；普通全屏仍可使用")
+        self.lb_pause_state.setObjectName("setStatus")
+        self.lb_pause_state.setWordWrap(True)
+        cl2.addWidget(self.lb_pause_state)
         lay.addStretch(1)
         return page
 
     def _toggle_gpu(self, checked):
         self.win._set_gpu(checked)
         self._refresh_perf()
+
+    def _toggle_pause_in_game(self, checked):
+        self.win._set_pause_in_game(checked)
+        self._refresh_pause()
+
+    def _refresh_pause(self):
+        if not hasattr(self, "lb_pause_state"):
+            return
+        self.lb_pause_state.setText(
+            "命中后箭头隐藏、轮询暂停；普通全屏仍可使用"
+            if self.cfg.pause_in_game()
+            else "已关闭：任何全屏下都保留边缘按钮")
 
     def _refresh_perf(self):
         info = render.gpu_info()
@@ -3461,6 +3483,11 @@ class SettingsDialog(QDialog):
             self.sw_gpu.setChecked(self.cfg.gpu_accel())
             self.sw_gpu.blockSignals(False)
             self._refresh_perf()
+        if hasattr(self, "sw_pause"):
+            self.sw_pause.blockSignals(True)
+            self.sw_pause.setChecked(self.cfg.pause_in_game())
+            self.sw_pause.blockSignals(False)
+            self._refresh_pause()
         if hasattr(self, "sl_icon"):
             self.sl_icon.blockSignals(True)
             self.sl_icon.setValue(self.cfg.icon_size())
@@ -4541,7 +4568,8 @@ class MainWindow(QMainWindow):
 
     def _build_trigger(self):
         self.trigger = EdgeTrigger(self.show_animated,
-                                   self.cfg.trigger_edge())
+                                   self.cfg.trigger_edge(),
+                                   pause_in_game=self.cfg.pause_in_game())
 
     def _install_global_hotkey(self):
         """全局热键 Ctrl+Alt+S：唤出/隐藏面板（右缘箭头的兜底入口）。"""
@@ -5773,6 +5801,17 @@ class MainWindow(QMainWindow):
             self.toast.show_message("GPU 渲染加速已开启" + tail, 2200)
         else:
             self.toast.show_message("GPU 渲染加速已关闭", 1800)
+
+    def _set_pause_in_game(self, on):
+        on = bool(on)
+        self.cfg.set_pause_in_game(on)
+        if getattr(self, "trigger", None) is not None:
+            self.trigger.set_pause_in_game(on)
+        self.toast.show_message(
+            "游戏 / 全屏视频时暂停边缘按钮已%s" % ("开启" if on else "关闭"),
+            2200)
+        if self._settings_dialog is not None:
+            self._settings_dialog.refresh()
 
     # ---------------- 自动更新 ----------------
     def _stop_update_workers(self):

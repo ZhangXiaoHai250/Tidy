@@ -166,6 +166,8 @@ class Config:
             # 自动更新：启动时后台查 GitHub，有新版本弹提示
             "auto_update": True,
             "last_update_check": 0,   # unix 时间戳，12 小时内不重复检查
+            # 游戏 / 全屏视频时暂停边缘按钮（普通全屏不受影响）
+            "pause_in_game": True,
         }
         self.load()
         # 旧配置缺项补齐（不覆盖用户已保存的值）
@@ -182,6 +184,7 @@ class Config:
         self.data.setdefault("pinned", [])
         self.data.setdefault("auto_update", True)
         self.data.setdefault("last_update_check", 0)
+        self.data.setdefault("pause_in_game", True)
         if not isinstance(self.data.get("usage"), dict):
             self.data["usage"] = {}
         if not isinstance(self.data.get("last_used"), dict):
@@ -332,6 +335,17 @@ class Config:
             self.data["trigger_edge"] = edge
             self.save()
         return edge
+
+    # ---------- 游戏 / 全屏视频模式 ----------
+    def pause_in_game(self):
+        return bool(self.data.get("pause_in_game", True))
+
+    def set_pause_in_game(self, on):
+        on = bool(on)
+        if on != self.data.get("pause_in_game"):
+            self.data["pause_in_game"] = on
+            self.save()
+        return on
 
     # ---------- 分类 ----------
     def categories(self):

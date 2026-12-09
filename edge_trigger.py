@@ -5,24 +5,22 @@
 - 常态：仅 7px 细条贴边（几乎不可见）
 - 鼠标靠近（≤30px）：胶囊箭头滑出（180ms 缓动），箭头指向屏幕内部
 - 单击：回调 on_activate 打开面板，箭头收起
-- 全屏程序运行时自动隐藏（与原桌宠行为一致）
+- 仅游戏 / 全屏视频时自动隐藏并暂停轮询；普通全屏（浏览器 F11、
+  IDE、资源管理器、Office、PPT 放映等）仍保持可用
 
 视觉（本轮改版）：
 - 黑色半透明胶囊（alpha 140，悬停加深）+ 1px 弱描边，背景圆角 10px
 - 白色 V 形箭头，水平居中，悬停增亮
 - 滑出/悬停动画均为 8ms QTimer 自驱补间，帧率 >60fps
 """
-import ctypes
 import math
 import time
-from ctypes import wintypes
 
 from PySide6.QtCore import QEasingCurve, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QApplication, QWidget
 
-_user32 = ctypes.windll.user32
-_SHELL_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"}
+import game_mode
 
 # 黑色半透明胶囊 + 白色箭头（桌面常驻，不随应用主题）
 CAPSULE_BASE = QColor(0, 0, 0, 160)           # 常态底色：黑色半透明
@@ -35,24 +33,8 @@ CAPSULE_RADIUS = 10                           # 背景圆角（偏小，利落�
 
 
 def fullscreen_active():
-    """前台是否为全屏窗口（覆盖整块主屏），桌面/任务栏不算。"""
-    try:
-        hwnd = _user32.GetForegroundWindow()
-        if not hwnd:
-            return False
-        cls = ctypes.create_unicode_buffer(256)
-        _user32.GetClassNameW(hwnd, cls, 256)
-        if cls.value in _SHELL_CLASSES:
-            return False
-        rect = wintypes.RECT()
-        if not _user32.GetWindowRect(hwnd, ctypes.byref(rect)):
-            return False
-        fw = rect.right - rect.left
-        fh = rect.bottom - rect.top
-        return (fw >= _user32.GetSystemMetrics(0)
-                and fh >= _user32.GetSystemMetrics(1))
-    except Exception:
-        return False
+    """兼容旧调用名：现在只表示游戏 / 全屏视频，不是任意全屏。"""
+    return game_mode.detect().active
 
 
 _anim_interval_checked = False
@@ -117,7 +99,7 @@ class EdgeTrigger(QWidget):
     BAND_RATIO = 0.42    # 触发带半高 = 屏幕可用边长的 42%（沿边大范围可唤出）
     EDGES = ("right", "left", "top", "bottom")
 
-    def __init__(self, on_activate, edge="right"):
+    def __init__(self, on_activate, edge="right", pause_in_game=True):
         super().__init__()
         self.on_activate = on_activate
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint
@@ -135,8 +117,9 @@ class EdgeTrigger(QWidget):
             self.setFixedSize(self.LEN, self.LONG)
         self._expanded = False
         self._active = False       # 面板已打开 → 箭头整体隐藏
-        self._auto_hidden = False  # 全屏导致隐藏
-        self._fs_tick = 0
+        self._auto_hidden = False  # 游戏 / 全屏视频导致隐藏
+        self._pause_in_game = bool(pause_in_game)
+        self._mode_kind = ""
         self._hover = 0.0          # 悬停渐变 0→1
 
         # 滑动补间（沿垂直于边缘的轴）+ 悬停补间（透明度），tick 对齐刷新率
@@ -159,6 +142,15 @@ class EdgeTrigger(QWidget):
         self.timer.timeout.connect(self._tick)
         self.timer.start(33)       # 30Hz 轮询足够跟手：快速划过边缘也不会漏
         self._last_pos = None
+
+        # 游戏 / 全屏视频检测：约 1 秒一次；命中后连主轮询与呼吸动画一起停，
+        # 只保留这个低频检测计时器，退出游戏后自动恢复。
+        self._mode_timer = QTimer(self)
+        self._mode_timer.setInterval(900)
+        self._mode_timer.timeout.connect(self._check_mode)
+        if self._pause_in_game:
+            self._mode_timer.start()
+            self._check_mode()
 
     # ---------------- 边缘几何 ----------------
     def _place(self, screen=None):
@@ -254,10 +246,6 @@ class EdgeTrigger(QWidget):
 
     # ---------------- 探测 ----------------
     def _tick(self):
-        self._fs_tick += 1
-        if self._fs_tick >= 30:        # 约 1 秒查一次全屏（33ms 轮询）
-            self._fs_tick = 0
-            self._check_fullscreen()
         if self._active or self._auto_hidden:
             return
         pos = self._cursor_pos()
@@ -301,27 +289,104 @@ class EdgeTrigger(QWidget):
     def _cursor_pos(self):
         return QApplication.primaryScreen() and _cursor()
 
-    def _check_fullscreen(self):
-        fs = fullscreen_active()
-        if fs and self.isVisible():
-            self._auto_hidden = True
-            self.hide()
-        elif not fs and self._auto_hidden:
-            self._auto_hidden = False
-            self.show()
+    # ---------------- 游戏 / 全屏视频模式 ----------------
+    def _stop_idle(self):
+        """暂停边缘探测与呼吸动画（面板打开或进入游戏模式时）。"""
+        self.timer.stop()
+        self._pulse.stop()
+
+    def _start_idle(self):
+        """恢复待命：30Hz 鼠标探测 + 25fps 呼吸动画。"""
+        if self._active or self._auto_hidden:
+            return
+        if not self.timer.isActive():
+            self.timer.start(33)
+        if not self._pulse.isActive():
+            self._pulse.start()
+
+    def _check_mode(self):
+        """低频检查前台是否进入游戏 / 全屏视频。"""
+        if not self._pause_in_game:
+            self._mode_kind = ""
+            self._leave_auto_hide()
+            return
+        info = game_mode.detect()
+        self._mode_kind = info.kind
+        if info.active:
+            self._enter_auto_hide()
+        else:
+            self._leave_auto_hide()
+
+    def _enter_auto_hide(self):
+        if self._auto_hidden:
+            return
+        self._auto_hidden = True
+        self._expanded = False
+        self._slide.stop()
+        self._fade.stop()
+        self._hover = 0.0
+        self._stop_idle()
+        self.hide()
+        self.update()
+
+    def _leave_auto_hide(self):
+        if not self._auto_hidden:
+            return
+        self._auto_hidden = False
+        if self._active:
+            return
+        self._expanded = False
+        self._hover = 0.0
+        self._slide.stop()
+        self._fade.stop()
+        self.move(*self._target_xy(False))
+        self._last_pos = None
+        self.show()
+        self._start_idle()
+        self.update()
+
+    def set_pause_in_game(self, enabled):
+        """设置页开关：关闭后立即恢复边缘箭头，并停掉模式检测。"""
+        enabled = bool(enabled)
+        if enabled == self._pause_in_game:
+            return
+        self._pause_in_game = enabled
+        if enabled:
+            self._mode_timer.start()
+            self._check_mode()
+        else:
+            self._mode_timer.stop()
+            self._mode_kind = ""
+            self._leave_auto_hide()
+
+    def is_paused(self):
+        """当前是否因游戏 / 全屏视频而暂停（测试与诊断用）。"""
+        return self._auto_hidden
 
     # ---------------- 面板联动 ----------------
     def set_active(self, active):
         """面板打开 → 箭头整体撤回；面板关闭 → 恢复待命。"""
-        self._active = active
-        if active:
+        self._active = bool(active)
+        if self._active:
             self._slide.stop()
+            self._fade.stop()
             self._expanded = False
+            self._hover = 0.0
+            self._stop_idle()
             self.hide()
         else:
+            self._expanded = False
+            self._slide.stop()
+            self._fade.stop()
+            self._hover = 0.0
             self.move(*self._target_xy(False))
             self._last_pos = None      # 面板收起后重新判定，恢复滑出
-            self.show()
+            if self._auto_hidden:
+                self.hide()
+            else:
+                self.show()
+                self._start_idle()
+            self.update()
 
     # ---------------- 交互 ----------------
     def mousePressEvent(self, e):
