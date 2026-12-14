@@ -263,11 +263,6 @@ QLabel#toast {{
     padding: 9px 20px;
 }}
 
-/* ---- 语音聆听反馈条 ---- */
-QLabel#voiceHint {{
-    color: {TEXT2}; font-size: 12.5px; background: transparent;
-}}
-
 /* ---- 规则对话框 ---- */
 QTableWidget {{
     background: {SURFACE}; color: {GRID_TEXT}; gridline-color: {BORDER};

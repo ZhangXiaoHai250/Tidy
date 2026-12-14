@@ -13,7 +13,7 @@ APP_NAME = "Tidy"
 APP_TITLE = "Tidy 桌面图标收纳面板"
 
 # 语义化版本：主版本.次版本.修订号
-__version__ = "1.3.0"
+__version__ = "1.3.3"
 
 # 打包时可选写入构建时间（留空则运行时按 exe / 源码的修改时间推断）
 BUILD_TIME = ""

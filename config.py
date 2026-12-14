@@ -26,7 +26,7 @@ def resource_dir():
 
 
 def config_dir():
-    """可写数据目录（config/语音模型等）。
+    """可写数据目录（配置等）。
 
     exe 模式放 %LOCALAPPDATA%\\Tidy，脚本模式放源码目录。
     旧版本用过 %LOCALAPPDATA%\\桌面图标面板，首次运行时自动迁移。
@@ -65,9 +65,6 @@ ROW_GAP_DEFAULT = 4
 COL_GAP_MIN = 0          # 卡片左右间距（列间距）
 COL_GAP_MAX = 48
 COL_GAP_DEFAULT = 10
-
-WAKE_WORD_DEFAULT = "Tidy"
-WAKE_WORD_LEGACY = ("拾匣",)   # 旧品牌默认唤醒词，加载时迁移为新默认
 
 # 屏幕边缘弹出按钮的停靠边（设置 → 外观）
 TRIGGER_EDGE_DEFAULT = "right"
@@ -158,8 +155,6 @@ class Config:
             "gpu_accel": True,
             "row_gap": ROW_GAP_DEFAULT,
             "col_gap": COL_GAP_DEFAULT,
-            "wake_enabled": False,
-            "wake_word": WAKE_WORD_DEFAULT,
             "usage": {},    # {item_key: 启动次数}  用于「按使用频率排序」
             "last_used": {},  # {item_key: unix 时间戳}  体检「久未使用」用
             "pinned": [],   # 收藏（置顶）的 item_key，按收藏先后排序
@@ -176,8 +171,6 @@ class Config:
         self.data.setdefault("gpu_accel", True)
         self.data.setdefault("row_gap", ROW_GAP_DEFAULT)
         self.data.setdefault("col_gap", COL_GAP_DEFAULT)
-        self.data.setdefault("wake_enabled", False)
-        self.data.setdefault("wake_word", WAKE_WORD_DEFAULT)
         self.data.setdefault("trigger_edge", TRIGGER_EDGE_DEFAULT)
         self.data.setdefault("usage", {})
         self.data.setdefault("last_used", {})
@@ -197,14 +190,7 @@ class Config:
         self.data["icon_size"] = self.clamp_icon(self.data["icon_size"])
         self.data["row_gap"] = self.clamp_gap(self.data["row_gap"])
         self.data["col_gap"] = self.clamp_col_gap(self.data["col_gap"])
-        self.data["wake_word"] = str(self.data["wake_word"] or
-                                     WAKE_WORD_DEFAULT).strip() or \
-            WAKE_WORD_DEFAULT
-        # 旧品牌默认唤醒词 → 新默认（用户自定义过的其它词保持原样）
-        if self.data["wake_word"] in WAKE_WORD_LEGACY:
-            self.data["wake_word"] = WAKE_WORD_DEFAULT
         self.data["gpu_accel"] = bool(self.data["gpu_accel"])
-        self.data["wake_enabled"] = bool(self.data["wake_enabled"])
 
     # ---------- 持久化 ----------
     def load(self):
@@ -299,28 +285,6 @@ class Config:
             self.data["col_gap"] = px
             self.save()
         return px
-
-    # ---------- 语音唤醒 ----------
-    def wake_enabled(self):
-        return bool(self.data.get("wake_enabled", False))
-
-    def set_wake_enabled(self, on):
-        on = bool(on)
-        if on != self.data.get("wake_enabled"):
-            self.data["wake_enabled"] = on
-            self.save()
-        return on
-
-    def wake_word(self):
-        w = str(self.data.get("wake_word") or WAKE_WORD_DEFAULT).strip()
-        return w or WAKE_WORD_DEFAULT
-
-    def set_wake_word(self, word):
-        word = (word or "").strip() or WAKE_WORD_DEFAULT
-        if word != self.data.get("wake_word"):
-            self.data["wake_word"] = word
-            self.save()
-        return word
 
     # ---------- 边缘弹出按钮位置 ----------
     def trigger_edge(self):

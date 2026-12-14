@@ -150,6 +150,8 @@ def main():
         client = server.nextPendingConnection()
         if client is None:
             return
+        # 每个转发进来的实例都会留下一个 QLocalSocket；不释放会随启动次数累积
+        client.disconnected.connect(client.deleteLater)
 
         def _on_ready():
             if b"show" not in bytes(client.readAll()):
@@ -165,7 +167,7 @@ def main():
                     client.disconnectFromServer()
                 except Exception:
                     pass
-                QTimer.singleShot(120, app.quit)
+                QTimer.singleShot(120, w._quit_app)
                 return
             try:
                 client.write(b"ok\n")
@@ -173,6 +175,7 @@ def main():
             except Exception:
                 pass
             w._show_from_tray()
+            client.deleteLater()
         client.readyRead.connect(_on_ready)
     server.newConnection.connect(_read)
 

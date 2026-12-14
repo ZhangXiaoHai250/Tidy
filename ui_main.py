@@ -165,6 +165,9 @@ class _TimerAnim(QObject):
         if t is not None:
             t.stop()
             t.deleteLater()
+        # 被新动画打断（stop_anim）时 _tick 不会再执行，这里统一释放；
+        # 否则每个被打断的动画都会作为 owner 的子对象常驻，长跑后累积。
+        self.deleteLater()
 
     def _tick(self):
         p = min(1.0, (time.monotonic() - self._t0) * 1000.0 / self._dur)
@@ -252,7 +255,7 @@ LINE_SVG = {
     "close": "x", "min": "minus", "max": "square", "restore": "copy",
     "menu": "panel-left", "refresh": "refresh-cw", "rules": "sliders-horizontal",
     "theme": "palette", "search": "search", "clock": "clock", "plus": "plus",
-    "mic": "mic", "settings": "settings", "perf": "monitor",
+    "settings": "settings", "perf": "monitor",
     "back": "arrow-left", "health": "shield-check",
 }
 
@@ -320,14 +323,6 @@ def line_icon(kind, color, size=18):
     elif kind == "plus":
         p.drawLine(QPointF(9, 4.5), QPointF(9, 13.5))
         p.drawLine(QPointF(4.5, 9), QPointF(13.5, 9))
-    elif kind == "mic":
-        # 话筒主体（竖向胶囊）
-        p.drawRoundedRect(QRectF(6.9, 2.6, 4.2, 8.0), 2.1, 2.1)
-        # U 型支架（下半弧，开口向上）
-        p.drawArc(QRectF(5.0, 5.6, 8.0, 8.0), 180 * 16, 180 * 16)
-        # 话筒杆 + 底座
-        p.drawLine(QPointF(9, 13.6), QPointF(9, 15.0))
-        p.drawLine(QPointF(6.2, 15.4), QPointF(11.8, 15.4))
     p.end()
     return QIcon(pm)
 
@@ -1547,11 +1542,34 @@ class SideSectionLabel(QWidget):
         p.end()
 
 
+def _drag_out_path(item):
+    """外部拖出时提供给系统的真实文件路径。
+
+    桌面条目可能是快捷方式：指向图片/视频的 .lnk 对 Photoshop 这类软件
+    不可用，这里直接给出目标文件；其余情况保持原生语义（拖出快捷方式本身）。
+    """
+    path = getattr(item, "path", "") or ""
+    target = getattr(item, "target", "") or ""
+    if getattr(item, "type", "") == "shortcut" and target \
+            and os.path.isfile(target):
+        ext = os.path.splitext(target)[1].lower()
+        if ext in classifier.IMAGE_EXTS or ext in classifier.VIDEO_EXTS:
+            path = target
+    if not path or not os.path.exists(path):
+        if not target or not os.path.exists(target):
+            return ""
+        path = target
+    return os.path.abspath(path)
+
+
 class AppGrid(QListWidget):
     """图标网格：支持 Ctrl/Shift/框选多选，并能把选中项拖到侧栏分类。
 
-    拖动数据只带 item key（JSON），不移动任何真实文件；松手后由主窗口
-    写入手动归类。文件夹浏览态（软件内进文件夹）不允许外拖。
+    拖动时同时提供两种数据：
+    - 内部私有 item key（JSON），供侧栏分类行接收后写入手动归类；
+    - 本地文件 URL，供 Photoshop / 剪辑软件 / 资源管理器等外部程序直接
+      接收（Windows 下由 Qt 转换为标准 CF_HDROP），不移动任何真实文件。
+    文件夹浏览态（软件内进文件夹）只允许拖出到外部，不能作为归类来源。
     """
 
     def __init__(self, parent=None):
@@ -1559,45 +1577,69 @@ class AppGrid(QListWidget):
         self.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.setDragEnabled(True)
         self.setDragDropMode(QAbstractItemView.DragOnly)
-        self.setDefaultDropAction(Qt.MoveAction)
+        self.setDefaultDropAction(Qt.CopyAction)
 
-    def _drag_keys(self):
-        keys = []
-        for it in self.selectedItems():
-            key = it.data(Qt.ItemDataRole.UserRole + 1)
-            if key:
-                keys.append(key)
-        return list(dict.fromkeys(keys))
+    def _drag_items(self):
+        items = []
+        for lw in self.selectedItems():
+            it = lw.data(Qt.UserRole)
+            if it is not None:
+                items.append(it)
+        return items
+
+    def _drag_mime(self, items, allow_internal=True):
+        """组装拖拽数据：内部归类 key + 外部程序可用的真实文件 URL。"""
+        mime = QMimeData()
+        if allow_internal:
+            keys = [it.key for it in items if getattr(it, "key", "")]
+            keys = list(dict.fromkeys(keys))
+            if keys:
+                mime.setData(ITEM_DRAG_MIME,
+                             json.dumps(keys).encode("utf-8"))
+        urls, seen = [], set()
+        for it in items:
+            path = _drag_out_path(it)
+            if not path:
+                continue
+            norm = os.path.normcase(path)
+            if norm in seen:
+                continue
+            seen.add(norm)
+            urls.append(QUrl.fromLocalFile(path))
+        if urls:
+            mime.setUrls(urls)
+        return mime
 
     def startDrag(self, supported_actions):
         win = self.window()
-        if getattr(win, "_folder_stack", None):
-            return                      # 文件夹内部的条目不属于桌面，不能归类
-        keys = self._drag_keys()
-        if not keys:
+        # 文件夹内部的条目不属于桌面：不能拖去侧栏归类，但仍可拖出给外部程序
+        in_folder = bool(getattr(win, "_folder_stack", None))
+        items = self._drag_items()
+        if not items:
             return
-        mime = QMimeData()
-        mime.setData(ITEM_DRAG_MIME, json.dumps(keys).encode("utf-8"))
+        mime = self._drag_mime(items, allow_internal=not in_folder)
+        if not mime.hasUrls() and not mime.hasFormat(ITEM_DRAG_MIME):
+            return
         drag = QDrag(self)
         drag.setMimeData(mime)
-        drag.setPixmap(self._drag_pixmap(keys))
+        drag.setPixmap(self._drag_pixmap(items))
         drag.setHotSpot(QPoint(24, 24))
-        drag.exec(Qt.MoveAction)
+        # 默认复制：拖到资源管理器 / 外部软件时不要把桌面上的真实文件移走
+        drag.exec(Qt.CopyAction | Qt.MoveAction, Qt.CopyAction)
 
-    def _drag_pixmap(self, keys):
+    def _drag_pixmap(self, items):
         """拖影：首个条目的图标 + 「N 项」标签，让批量拖动一眼可辨。"""
-        count = len(keys)
+        count = len(items)
         tokens = getattr(self.window(), "_tokens", None) or {}
         bg = qcolor(tokens.get("SURFACE", "#2b2b2b"))
         bg.setAlphaF(0.96)
         fg = qcolor(tokens.get("TEXT", "#ffffff"))
         border = qcolor(tokens.get("BORDER", "#555555"))
         icon = QIcon()
-        items = self.selectedItems()
-        if items:
-            icon = items[0].icon()
-        label = f"{count} 项" if count > 1 else (items[0].text() if items
-                                                 else "")
+        lw_items = self.selectedItems()
+        if lw_items:
+            icon = lw_items[0].icon()
+        label = f"{count} 项" if count > 1 else (items[0].name if items else "")
         fm = QFontMetrics(ui_font(12))
         text_w = min(150, fm.horizontalAdvance(label)) if label else 0
         w = 12 + 40 + (10 + text_w if label else 0) + 12
@@ -1887,126 +1929,6 @@ class GridDelegate(QStyledItemDelegate):
         return path
 
 
-class VoiceBars(QWidget):
-    """搜索胶囊内的聆听状态层：音量条 + 实时识别文本。
-
-    定位策略（本轮修正）：作为 search_pill 的子控件铺满胶囊内部，
-    而不是浮在窗口上的独立卡片——位置天然贴合搜索框，不会遮挡
-    网格图标，也不再依赖跨控件的坐标映射。录音时覆盖输入框，
-    显示「正在聆听…」，并把 Vosk 的中间识别结果实时回显，
-    让用户能立刻判断是否被听到。
-    """
-
-    BAR_N = 5
-
-    def __init__(self, window, pill):
-        super().__init__(pill)
-        self._win = window
-        self._pill = pill
-        self._levels = [0.12] * self.BAR_N
-        self._target = 0.12
-        self._phase = 0.0
-        self._hint = ""
-        self.setAttribute(Qt.WA_TransparentForMouseEvents)
-        self.hide()
-        self._timer = QTimer(self)
-        self._timer.setInterval(_anim_interval())
-        self._timer.timeout.connect(self._tick)
-        pill.installEventFilter(self)
-
-    # ---- 生命周期 ----
-    def start(self):
-        self._reposition()
-        self._target = 0.12
-        self._hint = ""
-        self.show()
-        self.raise_()
-        self._timer.start()
-
-    def stop(self):
-        self._timer.stop()
-        self.hide()
-
-    def set_hint(self, text):
-        """实时识别文本（可为空，空则显示默认提示）。"""
-        text = (text or "").strip()
-        if text != self._hint:
-            self._hint = text
-            self.update()
-
-    def eventFilter(self, obj, ev):
-        if obj is self._pill and ev.type() == QEvent.Resize:
-            self._reposition()
-        return super().eventFilter(obj, ev)
-
-    def reposition(self):
-        if self.isVisible():
-            self._reposition()
-
-    def _reposition(self):
-        r = self._pill.rect().adjusted(1, 1, -1, -1)
-        self.setGeometry(r)
-
-    # ---- 动画 ----
-    def set_level(self, v):
-        try:
-            self._target = max(0.10, min(1.0, float(v)))
-        except Exception:
-            pass
-
-    def _tick(self):
-        self._phase += 0.35
-        for i in range(self.BAR_N):
-            tgt = self._target * (0.55 + 0.45 *
-                                  abs(math.sin(self._phase + i * 0.9)))
-            self._levels[i] += (tgt - self._levels[i]) * 0.35
-        self.update()
-
-    def paintEvent(self, e):
-        t = getattr(self._win, "_tokens", {})
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        w, h = self.width(), self.height()
-        accent = qcolor(t.get("ACCENT", "#ff4e45"))
-
-        # 底板：与胶囊同形，用不透明表面色盖住输入框
-        rad = max(8.0, h / 2.0 - 1.0)
-        p.setPen(Qt.NoPen)
-        p.setBrush(qcolor(t.get("SURFACE2", "#26262a")))
-        p.drawRoundedRect(QRectF(0, 0, w, h), rad, rad)
-        # 强调描边随音量脉冲
-        border = QColor(accent)
-        border.setAlphaF(0.35 + 0.55 * min(1.0, self._target * 1.6))
-        p.setBrush(Qt.NoBrush)
-        p.setPen(QPen(border, 1.2))
-        p.drawRoundedRect(QRectF(0.6, 0.6, w - 1.2, h - 1.2), rad, rad)
-
-        # 音量条（垂直居中）
-        bar_w, gap = 3.0, 3.0
-        x0 = 16.0
-        mid = h / 2.0
-        p.setPen(Qt.NoPen)
-        for i, lv in enumerate(self._levels):
-            bh = 5.0 + lv * 20.0
-            c = accent if lv > 0.45 else \
-                mix(accent, qcolor(t.get("TEXT2", "#888888")), 0.5)
-            p.setBrush(c)
-            p.drawRoundedRect(QRectF(x0 + i * (bar_w + gap),
-                                     mid - bh / 2.0, bar_w, bh), 1.5, 1.5)
-
-        # 文案：有中间识别结果时回显，否则提示说话
-        p.setFont(ui_font(13))
-        p.setPen(qcolor(t.get("TEXT2", "#888888")))
-        tx = x0 + self.BAR_N * (bar_w + gap) + 10
-        text = ("正在聆听… 「%s」" % self._hint) if self._hint \
-            else "正在聆听… 说出应用名"
-        fm = QFontMetrics(p.font())
-        text = fm.elidedText(text, Qt.ElideRight, int(w - tx - 12))
-        p.drawText(QRectF(tx, 0, w - tx - 10, h),
-                   Qt.AlignVCenter | Qt.AlignLeft, text)
-        p.end()
-
-
 class Toast(QLabel):
     """底部居中的轻提示：淡入上滑出现，停留后淡出（不打断操作流）。"""
 
@@ -2092,130 +2014,6 @@ class Toast(QLabel):
         p.setBrush(bg)
         p.drawRoundedRect(r, 10, 10)
         super().paintEvent(e)
-
-
-class WakeCard(QWidget):
-    """语音唤醒后的顶部 mini 卡片。
-
-    独立置顶小窗（不进任务栏、不抢焦点）：淡入 + 17px 下滑出现，
-    4.2s 后自动淡出；点击卡片唤出主面板。仅在面板处于后台时弹出。
-    """
-
-    opened = Signal()
-
-    W = 452
-    H = 92
-
-    def __init__(self, window):
-        super().__init__(None, Qt.Tool | Qt.FramelessWindowHint |
-                         Qt.WindowStaysOnTopHint |
-                         Qt.WindowDoesNotAcceptFocus)
-        self._win = window
-        self.setAttribute(Qt.WA_TranslucentBackground)
-        self.setAttribute(Qt.WA_ShowWithoutActivating)
-        self.setFixedSize(self.W, self.H)
-        self.setCursor(Qt.PointingHandCursor)
-        self._title = "语音唤醒"
-        self._text = ""
-        self._op = 0.0
-        self._y_base = 24
-        self._anim = None
-        self._eff = QGraphicsOpacityEffect(self)
-        self._eff.setOpacity(0.0)
-        self.setGraphicsEffect(self._eff)
-        self._hide_timer = QTimer(self)
-        self._hide_timer.setSingleShot(True)
-        self._hide_timer.timeout.connect(self._fade_out)
-
-    # ---- 展示 ----
-    def show_wake(self, title, text, sub=""):
-        self._title = title or "语音唤醒"
-        self._text = text or sub or "点击打开面板"
-        self._place()
-        self.show()
-        self.raise_()
-        stop_anim(self._anim)
-        self._op = 0.0
-        self._eff.setOpacity(0.0)
-        self.move(self.x(), self._y_base - 17)
-        self._anim = animate_value(self, 0.0, 1.0, 210, self._set_op)
-        self._hide_timer.start(4200)
-
-    def _place(self):
-        scr = QApplication.primaryScreen()
-        avail = scr.availableGeometry() if scr else QRect(0, 0, 1920, 1080)
-        self._y_base = avail.top() + 24
-        self.setGeometry((avail.width() - self.W) // 2 + avail.left(),
-                         self._y_base, self.W, self.H)
-
-    def _set_op(self, v):
-        self._op = v
-        self._eff.setOpacity(v)
-        self.move(self.x(), self._y_base - int(round((1.0 - v) * 17)))
-
-    def _fade_out(self):
-        stop_anim(self._anim)
-        self._anim = animate_value(self, self._op, 0.0, 190,
-                                   self._set_op, on_end=self.hide)
-
-    def close_card(self):
-        self._hide_timer.stop()
-        stop_anim(self._anim)
-        self.hide()
-
-    # ---- 交互 ----
-    def mousePressEvent(self, e):
-        if e.button() == Qt.LeftButton:
-            self.opened.emit()
-            self.close_card()
-        super().mousePressEvent(e)
-
-    # ---- 绘制 ----
-    def paintEvent(self, e):
-        t = getattr(self._win, "_tokens", {}) or {}
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        r = QRectF(0.5, 0.5, self.width() - 1.5, self.height() - 1.5)
-
-        bg = qcolor(t.get("MENU_BG", "#242427"))
-        bg.setAlphaF(0.97)
-        p.setPen(QPen(qcolor(t.get("BORDER", "#313136")), 1))
-        p.setBrush(bg)
-        p.drawRoundedRect(r, 16, 16)
-
-        # 左侧强调色细条（品牌色 3px，两头收窄）
-        p.setPen(Qt.NoPen)
-        p.setBrush(qcolor(t.get("ACCENT", "#ff4e45")))
-        p.drawRoundedRect(QRectF(r.left() + 1, r.top() + 22, 3, self.height()
-                                 - 45), 1.5, 1.5)
-
-        # 应用图标
-        pm = icons.app_icon().pixmap(64, 64)
-        pm.setDevicePixelRatio(2.0)
-        p.drawPixmap(QRectF(18, (self.height() - 32) / 2, 32, 32), pm,
-                     QRectF(0, 0, pm.width(), pm.height()))
-
-        # 标题 + 识别内容
-        p.setFont(ui_font(13.5, QFont.DemiBold))
-        p.setPen(qcolor(t.get("TEXT", "#f2f2f4")))
-        p.drawText(QRectF(60, 18, self.width() - 96, 22),
-                   Qt.AlignLeft | Qt.AlignVCenter, self._title)
-        p.setFont(ui_font(13))
-        p.setPen(qcolor(t.get("TEXT2", "#a6a6ad")))
-        fm = QFontMetrics(ui_font(13))
-        p.drawText(QRectF(60, 44, self.width() - 96, 22),
-                   Qt.AlignLeft | Qt.AlignVCenter,
-                   fm.elidedText(self._text, Qt.ElideRight,
-                                 int(self.width() - 96)))
-
-        # 右箭头（细线 chevron，避免字体缺字）
-        pen = QPen(qcolor(t.get("TEXT2", "#a6a6ad")), 1.6)
-        pen.setCapStyle(Qt.RoundCap)
-        p.setPen(pen)
-        cx, cy = self.width() - 26, self.height() / 2
-        p.drawLine(QPointF(cx - 3, cy - 5), QPointF(cx + 2, cy))
-        p.drawLine(QPointF(cx + 2, cy), QPointF(cx - 3, cy + 5))
-        p.end()
 
 
 class FlatCombo(QComboBox):
@@ -3224,12 +3022,6 @@ class SettingsDialog(QDialog):
         self.sw_autostart = self._switch_row(
             cl, "开机自启动", autostart.is_enabled(), self._toggle_autostart)
 
-        cl2 = self._card(lay)
-        self.sw_wake = self._switch_row(
-            cl2, "语音唤醒", self.cfg.wake_enabled(), self._toggle_wake)
-        self.le_wake = self._input_row(
-            cl2, "唤醒词", self.cfg.wake_word(), self._commit_wake_word)
-        self.le_wake.setEnabled(self.cfg.wake_enabled())
         lay.addStretch(1)
         return page
 
@@ -3264,19 +3056,6 @@ class SettingsDialog(QDialog):
             self.sw_autostart.blockSignals(True)
             self.sw_autostart.setChecked(not checked)
             self.sw_autostart.blockSignals(False)
-
-    def _toggle_wake(self, checked):
-        if not self.win._set_wake_enabled(checked):
-            self.sw_wake.blockSignals(True)
-            self.sw_wake.setChecked(False)
-            self.sw_wake.blockSignals(False)
-        self.le_wake.setEnabled(self.cfg.wake_enabled())
-
-    def _commit_wake_word(self, text):
-        word = self.win._set_wake_word(text)
-        if word != text:
-            self.le_wake.setText(word)
-        self.win.toast.show_message("唤醒词：%s" % word, 1800)
 
     # ---------------- 外观 ----------------
     def _page_appearance(self):
@@ -3470,14 +3249,6 @@ class SettingsDialog(QDialog):
             self.sw_autostart.blockSignals(True)
             self.sw_autostart.setChecked(autostart.is_enabled())
             self.sw_autostart.blockSignals(False)
-        if hasattr(self, "sw_wake"):
-            self.sw_wake.blockSignals(True)
-            self.sw_wake.setChecked(self.cfg.wake_enabled())
-            self.sw_wake.blockSignals(False)
-            self.le_wake.blockSignals(True)
-            self.le_wake.setText(self.cfg.wake_word())
-            self.le_wake.blockSignals(False)
-            self.le_wake.setEnabled(self.cfg.wake_enabled())
         if hasattr(self, "sw_gpu"):
             self.sw_gpu.blockSignals(True)
             self.sw_gpu.setChecked(self.cfg.gpu_accel())
@@ -3852,15 +3623,10 @@ class MainWindow(QMainWindow):
         self._col_gap = self.cfg.col_gap()
         self._gpu_accel = self.cfg.gpu_accel()
         self._settings_dialog = None
-        self._wake_worker = None
-        self._wake_card = None
         self._icon_queue = []
         self._icon_pending = set()
         self._vscroll_target = None    # 平滑滚动目标
         self._vscroll_anim = None
-        self._voice_worker = None
-        self._voice_pulse = None
-        self._voice_idle = None        # 闲置释放识别模型（约 300MB）
         self._update_worker = None     # 检查更新线程
         self._download_worker = None   # 更新包下载线程
         self._update_dialog = None
@@ -3917,9 +3683,6 @@ class MainWindow(QMainWindow):
         self._build_trigger()
         self._install_global_hotkey()
         self.rescan()
-        # 语音唤醒：启用状态下随程序常驻监听（延迟启动，避免拖慢开屏）
-        if self.cfg.wake_enabled():
-            QTimer.singleShot(1800, self._start_wake)
         # 启动后自动检查更新（后台线程，不阻塞开屏；自启实例晚一点再查，
         # 避免一开机就在桌面中央弹窗）
         QTimer.singleShot(15000 if "--autostart" in sys.argv else 3200,
@@ -4072,11 +3835,6 @@ class MainWindow(QMainWindow):
         self.btn_search.clicked.connect(self._launch_first_result)
         pl.addWidget(self.btn_search)
         bl.addWidget(pill)
-        # 独立圆形麦克风按钮（参考图：搜索框右侧，不进胶囊）
-        self.btn_mic = AnimatedIconButton(
-            "mic", self._tokens, "语音搜索（点击说话）", 38)
-        self.btn_mic.clicked.connect(self._start_voice_search)
-        bl.addWidget(self.btn_mic)
         bl.addStretch(1)
 
         sep = QFrame()
@@ -4187,9 +3945,8 @@ class MainWindow(QMainWindow):
             sc.setContext(Qt.WidgetWithChildrenShortcut)
             sc.activated.connect(self._launch_selected)
 
-        # 轻提示 Toast（归类/主题/语音等操作反馈）
+        # 轻提示 Toast（归类/主题等操作反馈）
         self.toast = Toast(self)
-        self.voice_bars = VoiceBars(self, self.search_pill)
 
         outer.addWidget(right, 1)
 
@@ -4221,124 +3978,6 @@ class MainWindow(QMainWindow):
                 self.activate_item(lw.data(Qt.UserRole))
                 return
 
-    # ---------------- 语音搜索 ----------------
-    def _start_voice_search(self):
-        """点击麦克风：录音识别线程 + 胶囊内聆听状态 + 按钮脉冲动画。
-
-        录音进行中再次点击 = 取消（中断线程），避免「点了没反应」。
-        """
-        if self._voice_worker is not None and self._voice_worker.isRunning():
-            self._voice_worker.requestInterruption()
-            self._stop_voice_pulse()
-            return
-        import voice as voice_mod
-        if not voice_mod.available():
-            self.toast.show_message(
-                "语音依赖未安装：pip install sherpa-onnx pyaudio", 3200)
-            return
-        self._voice_pulse_t0 = time.monotonic()
-        self._voice_pulse = QTimer(self)
-        self._voice_pulse.setInterval(_anim_interval())
-        self._voice_pulse.timeout.connect(self._voice_pulse_tick)
-        self._voice_pulse.start()
-        self.btn_mic.setToolTip("正在聆听…（再次点击取消）")
-        self.voice_bars.start()
-        # 唤醒监听与一次性识别共用麦克风：先让出设备，结束再恢复
-        self._stop_wake()
-
-        self._voice_worker = voice_mod.VoiceWorker(timeout=7.0,
-                                                   cfg=self.cfg, parent=self)
-        self._voice_worker.listening.connect(self._on_voice_listening)
-        self._voice_worker.level.connect(self.voice_bars.set_level)
-        self._voice_worker.partial.connect(self.voice_bars.set_hint)
-        self._voice_worker.status.connect(
-            lambda msg: self.toast.update_message(msg))
-        self._voice_worker.progress.connect(self._on_voice_progress)
-        self._voice_worker.finished_ok.connect(self._on_voice_result)
-        self._voice_worker.failed.connect(self._on_voice_failed)
-        self._voice_worker.finished.connect(self._on_voice_done)
-        self._voice_worker.start()
-
-    def _on_voice_progress(self, pct):
-        self.toast.update_message("正在下载语音识别模型 %d%%" % pct)
-
-    def _on_voice_listening(self):
-        pass  # 聆听反馈由胶囊内 VoiceBars 承担
-
-    def _voice_aliases(self):
-        """软件名 → 别名（可执行文件名、快捷方式名），供语音模糊匹配。"""
-        aliases = {}
-        for it in self.all_items:
-            extra = []
-            for p in (getattr(it, "target", "") or "", it.path or ""):
-                base = os.path.basename(p)
-                if base:
-                    extra.append(os.path.splitext(base)[0])
-                    extra.append(base)
-            aliases[it.name] = [a for a in extra if a]
-        return aliases
-
-    def _on_voice_result(self, cn_text, en_text):
-        """双路识别结果 → 与全部软件名（含别名）模糊匹配，取最优。"""
-        import voice as voice_mod
-        names = [it.name for it in self.all_items]
-        score, name = voice_mod.best_match(cn_text, en_text, names,
-                                           aliases=self._voice_aliases())
-        self._focus_search()
-        if name and score >= voice_mod.MATCH_THRESHOLD:
-            self.toast.show_message(
-                "语音匹配：%s（回车或双击启动）" % name, 3000)
-            self.search.setText(name)          # 网格过滤到该应用
-            self.grid.setCurrentRow(0)         # 选中 → 回车即启动
-        else:
-            # 回退搜索时去掉标点与「打开/帮我」，否则搜索框里是一整句废话
-            text = voice_mod.clean_query(cn_text or en_text) or \
-                (cn_text or en_text)
-            if text:
-                self.toast.show_message(
-                    "没有匹配到软件，已按「%s」搜索" % text, 2600)
-                self.search.setText(text)
-            else:
-                self.toast.show_message("没有识别到内容", 2200)
-
-    def _voice_pulse_tick(self):
-        # 麦克风按钮呼吸脉冲（正弦，约 1.4s 周期）
-        t = (time.monotonic() - getattr(self, "_voice_pulse_t0",
-                                        time.monotonic())) / 0.7
-        self.btn_mic._set_hover(0.55 + 0.45 * abs(math.sin(math.pi * t)))
-
-    def _stop_voice_pulse(self):
-        if self._voice_pulse is not None:
-            self._voice_pulse.stop()
-            self._voice_pulse.deleteLater()
-            self._voice_pulse = None
-        self.btn_mic._set_hover(0.0)
-        self.btn_mic.setToolTip("语音搜索（点击说话）")
-        self.voice_bars.stop()
-
-    def _on_voice_failed(self, msg):
-        self.toast.show_message(msg, 2800)
-
-    def _on_voice_done(self):
-        self._stop_voice_pulse()
-        self._schedule_engine_release()
-        if self.cfg.wake_enabled():
-            self._start_wake()      # 释放麦克风后恢复后台唤醒
-
-    def _schedule_engine_release(self, ms=600000):
-        """识别模型常驻约 300MB：闲置 10 分钟后释放，下次使用再加载。"""
-        if self._voice_idle is None:
-            self._voice_idle = QTimer(self)
-            self._voice_idle.setSingleShot(True)
-            self._voice_idle.timeout.connect(self._release_voice_engine)
-        self._voice_idle.start(ms)
-
-    def _release_voice_engine(self):
-        if self._voice_worker is not None and self._voice_worker.isRunning():
-            return
-        import voice as voice_mod
-        voice_mod.release_engine()
-
     # ---------------- 主题 / 图标同步 ----------------
     def _style_clear_button(self):
         """把 QLineEdit 自带的清除按钮换成细线图标，去掉系统默认的方块样式。"""
@@ -4356,7 +3995,7 @@ class MainWindow(QMainWindow):
     def _apply_tokens_to_widgets(self):
         t = self._tokens
         for b in (self.btn_menu, self.btn_min, self.btn_max, self.btn_close,
-                  self.btn_search, self.btn_mic, self.btn_back):
+                  self.btn_search, self.btn_back):
             b.set_tokens(t)
         self.btn_max.set_kind("restore" if self.isMaximized() else "max")
         self._style_clear_button()
@@ -4492,8 +4131,6 @@ class MainWindow(QMainWindow):
             self._normal_size = self.size()
         if getattr(self, "toast", None) is not None and self.toast.isVisible():
             self.toast.reposition(self.width(), self.height())
-        if getattr(self, "voice_bars", None) is not None:
-            self.voice_bars.reposition()
         super().resizeEvent(e)
         self._apply_grid_metrics()
 
@@ -4600,7 +4237,7 @@ class MainWindow(QMainWindow):
         act_update = QAction("检查更新", menu)
         act_update.triggered.connect(lambda: self._check_updates(manual=True))
         act_quit = QAction("退出", menu)
-        act_quit.triggered.connect(QApplication.quit)
+        act_quit.triggered.connect(self._quit_app)
         for a in (act_show, act_scan, act_health, act_update):
             menu.addAction(a)
         menu.addSeparator()
@@ -4754,6 +4391,8 @@ class MainWindow(QMainWindow):
                 del self._thumb_icons[k]
             # 重扫时失败记录一并清掉：文件可能已被换成能解码的版本
             self._thumb_failed.clear()
+            # 已删除条目的排队封面不再有意义，清掉避免 pending 集合长期累积
+            self._thumb_pending.intersection_update(valid)
             self._icon_queue.clear()
             self._icon_pending.clear()
             self.rebuild_nav()
@@ -5376,9 +5015,16 @@ class MainWindow(QMainWindow):
         透明」窗口：一旦叠加 windowOpacity 动画（Qt 自带的 UI_FadeMenu 与
         本函数原来各挂了一个），Windows 会退回常量 alpha 合成，丢失逐像素
         透明——四个圆角在淡入过程中发黑，子菜单还会卡在中途半透明（实测
-        卡在 0.60）。菜单容器已改为瞬时显示，淡入整体取消。"""
+        卡在 0.60）。菜单容器已改为瞬时显示，淡入整体取消。
+
+        菜单构造时以主窗口为父，exec() 收起后不会自动销毁；这里统一
+        deleteLater，避免每次右键都留下一个菜单与全部 QAction。
+        """
         self._style_menu(menu)
-        return menu.exec(pos)
+        try:
+            return menu.exec(pos)
+        finally:
+            menu.deleteLater()
 
     def _grid_menu(self, pos):
         lw = self.grid.itemAt(pos)
@@ -5678,7 +5324,11 @@ class MainWindow(QMainWindow):
         self.refresh_grid(animate=True)
 
     def _open_rules(self):
-        RulesDialog(self.cfg, self, on_saved=self._on_rules_saved).exec()
+        dlg = RulesDialog(self.cfg, self, on_saved=self._on_rules_saved)
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()      # 构造时以主窗口为父，不主动释放会一直累积
 
     def _on_rules_saved(self):
         self._reclassify_all()
@@ -5694,7 +5344,11 @@ class MainWindow(QMainWindow):
 
     # ---------------- 桌面体检 ----------------
     def _open_health(self):
-        HealthDialog(self).exec()
+        dlg = HealthDialog(self)
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()      # 每次打开都会 new 一轮行控件，必须释放
 
     def build_health_report(self):
         """体检数据：只看桌面第一层（文件夹里的东西由用户自己管理）。
@@ -5902,6 +5556,7 @@ class MainWindow(QMainWindow):
         dlg = UpdateDialog(self, info)
         self._update_dialog = dlg
         dlg.finished.connect(lambda _=0: setattr(self, "_update_dialog", None))
+        dlg.finished.connect(lambda _=0: dlg.deleteLater())
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
@@ -5959,113 +5614,7 @@ class MainWindow(QMainWindow):
         if dlg is not None:
             dlg.set_busy(True, "正在重启完成更新…")
         self._dismiss_update(info)
-        QTimer.singleShot(600, QApplication.quit)
-
-    # ---------------- 语音唤醒 ----------------
-    def _start_wake(self):
-        """后台常驻唤醒监听：面板隐藏/最小化时仍然工作。"""
-        if not self.cfg.wake_enabled():
-            return
-        import voice as voice_mod
-        if self._wake_worker is not None and self._wake_worker.isRunning():
-            return
-        if not voice_mod.wake_supported():
-            return
-        w = voice_mod.WakeWorker(self.cfg.wake_word(), cfg=self.cfg,
-                                 parent=self)
-        w.woke.connect(self._on_wake)
-        w.state.connect(self._on_wake_state)
-        self._wake_worker = w
-        w.start()
-
-    def _stop_wake(self, wait_ms=1500):
-        w, self._wake_worker = self._wake_worker, None
-        if w is None:
-            return
-        try:
-            w.requestInterruption()
-            w.wait(wait_ms)
-            w.release()            # 丢掉识别器，模型才能真的被卸载
-        except RuntimeError:
-            pass
-        w.deleteLater()
-        # 唤醒被关闭时顺手卸载 Vosk 模型（约 40MB）；临时让出麦克风不卸
-        if not self.cfg.wake_enabled():
-            try:
-                import voice as voice_mod
-                voice_mod.release_wake_model()
-            except Exception:
-                pass
-
-    def _on_wake_state(self, state):
-        if state in ("listening", "stopped"):
-            return
-        if self.isVisible():
-            self.toast.show_message("语音唤醒不可用：%s" % state, 3600)
-
-    def _set_wake_enabled(self, on):
-        on = bool(on)
-        import voice as voice_mod
-        if on and not voice_mod.wake_supported():
-            self.cfg.set_wake_enabled(False)
-            self.toast.show_message(
-                "语音唤醒需要 vosk、pyaudio 与中文识别模型", 3600)
-            return False
-        self.cfg.set_wake_enabled(on)
-        if on:
-            self.toast.show_message(
-                "语音唤醒已开启：说「%s」" % self.cfg.wake_word(), 2400)
-            self._start_wake()
-        else:
-            self._stop_wake()
-            self.toast.show_message("语音唤醒已关闭", 1800)
-        return True
-
-    def _set_wake_word(self, word):
-        word = self.cfg.set_wake_word(word)
-        if self._wake_worker is not None:
-            self._wake_worker.set_wake_word(word)
-        return word
-
-    def _wake_match(self, text):
-        import voice as voice_mod
-        names = [it.name for it in self.all_items]
-        score, name = voice_mod.best_match(text, "", names,
-                                           aliases=self._voice_aliases())
-        if name and score >= voice_mod.MATCH_THRESHOLD:
-            return name, score
-        return None, 0.0
-
-    def _launch_by_name(self, name):
-        for it in self.all_items:
-            if it.name == name:
-                self.launch(it)
-                return
-
-    def _show_wake_card(self, title, text):
-        if self._wake_card is None:
-            self._wake_card = WakeCard(self)
-            self._wake_card.opened.connect(self._show_from_tray)
-        self._wake_card.show_wake(title, text)
-
-    def _on_wake(self, wake_word, command):
-        """唤醒命中：面板在后台 → 顶部 mini 卡片；在前台 → 轻提示。"""
-        cmd = (command or "").strip()
-        target = self._wake_match(cmd)[0] if cmd else None
-        foreground = self.isVisible() and not self.isMinimized()
-        if foreground:
-            if target:
-                self.toast.show_message("正在打开 %s" % target, 2200)
-                QTimer.singleShot(120, lambda n=target: self._launch_by_name(n))
-            else:
-                self.toast.show_message("已唤醒「%s」" % wake_word, 2000)
-            return
-        if target:
-            self._show_wake_card("正在打开 %s" % target, cmd or "点击打开面板")
-            QTimer.singleShot(260, lambda n=target: self._launch_by_name(n))
-        else:
-            title = "没找到「%s」" % cmd if cmd else "已唤醒「%s」" % wake_word
-            self._show_wake_card(title, "点击打开面板")
+        QTimer.singleShot(600, self._quit_app)
 
     # ---------------- 自启 ----------------
     def _toggle_autostart(self, checked):
@@ -6106,6 +5655,26 @@ class MainWindow(QMainWindow):
         else:
             self.show_animated()
 
+    def _quit_app(self):
+        """真正退出：先收起托盘图标 / 边缘箭头，再停线程并退出。
+
+        Qt 6.9 在「托盘图标 + 置顶工具窗」同时可见时，QApplication.quit()
+        可能只返回不生效（实测事件循环不退出、aboutToQuit 也不触发）；
+        先 hide 掉这两个常驻窗口即可稳定退出。
+        """
+        try:
+            if getattr(self, "tray", None) is not None:
+                self.tray.hide()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "trigger", None) is not None:
+                self.trigger.hide()
+        except Exception:
+            pass
+        self._stop_thumb_worker()
+        QApplication.quit()
+
     def closeEvent(self, event):
         self._save_geometry()
         if self.tray.isVisible():
@@ -6121,3 +5690,4 @@ class MainWindow(QMainWindow):
         else:
             self._stop_thumb_worker()
             event.accept()
+            self._quit_app()
